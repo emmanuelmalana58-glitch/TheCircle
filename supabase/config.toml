@@ -1,0 +1,11 @@
+# Minimal Supabase CLI config for running the stack locally (`supabase start`).
+# Everything not listed here uses the CLI defaults.
+project_id = "circle-friends"
+
+[auth]
+# Registration goes through our own API (admin approval is the gate), so email
+# confirmation is not needed locally.
+enable_signup = true
+
+[auth.email]
+enable_confirmations = false
