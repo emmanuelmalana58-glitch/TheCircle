@@ -92,6 +92,7 @@ git push -u origin main
    3. `20260103000000_memory_description_optional.sql`
    4. `20260104000000_events.sql`
    5. `20260105000000_group_chat.sql`
+   6. `20260106000000_unlimited_memories_feed.sql` (two indexes; only makes the photo feed faster, safe to run any time)
 3. Supabase **Storage is not used**: photos, videos and voice notes all live in Google Drive (Step 4), so no bucket is needed.
 4. Get your keys from **Project Settings → API** (URL) and **API Keys**:
    - Project URL → `NEXT_PUBLIC_SUPABASE_URL`

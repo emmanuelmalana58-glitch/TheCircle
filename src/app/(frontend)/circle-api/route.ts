@@ -3,7 +3,7 @@ import { adminClient } from '@/lib/supabase/admin'
 import { supabaseAnonKey, supabaseUrl } from '@/lib/supabase/env'
 import { removeMedia, storeMedia } from '@/lib/media-storage'
 import { getMember, PROFILE_PUBLIC_COLUMNS, type ProfileRow } from '@/lib/session'
-import { ALLOWED_CHAT_IMAGE, ALLOWED_MEDIA, EVENT_CATEGORIES, UUID, isValidDate, isValidTime, mediaUrl, safeExtension, sameOrigin, setupHint, toEvent, toPerson } from '@/lib/circle-shared'
+import { ALLOWED_CHAT_IMAGE, ALLOWED_MEDIA, EVENT_CATEGORIES, MEMORY_CURSOR, UUID, isValidDate, isValidTime, mediaUrl, olderThanCursor, safeExtension, sameOrigin, setupHint, toEvent, toPerson } from '@/lib/circle-shared'
 import { checkDriveUpload } from '@/lib/direct-upload'
 
 /** Memories have no size limit (Drive's own 5 TB applies); this only bounds the non-chunked path, which buffers the file in memory. */
@@ -13,62 +13,168 @@ type Row = Record<string, any>
 const fail = (error: string, status = 400) => Response.json({ error }, { status })
 const USERNAME = /^[A-Za-z0-9_.-]{2,40}$/
 
-export async function GET() {
+/**
+ * Memories are served in pages, newest first, so the feed can grow without any limit: the browser asks for older pages as you
+ * scroll. Nothing here ever deletes or hides older memories, and nothing is dropped when new ones are uploaded.
+ */
+const MEMORY_PAGE = 48
+/** PostgREST (Supabase's API) returns at most 1000 rows per request by default. */
+const ROW_CHUNK = 1000
+
+/** Reads a whole query in chunks of ROW_CHUNK rows so nothing is silently cut off at the server's row limit. */
+async function selectAll(build: (from: number, to: number) => PromiseLike<{ data: any[] | null; error: any }>) {
+  const rows: Row[] = []
+  for (let from = 0; ; from += ROW_CHUNK) {
+    const { data, error } = await build(from, from + ROW_CHUNK - 1)
+    if (error) return { data: null, error }
+    rows.push(...(data ?? []))
+    if ((data?.length ?? 0) < ROW_CHUNK) return { data: rows, error: null }
+  }
+}
+
+const loadFailed = (error: unknown) => {
+  console.error('[circle-api]', error)
+  return fail(setupHint(error) ?? 'Could not load your circle.', 500)
+}
+
+/**
+ * GET /circle-api?memories=1[&before=<cursor>][&type=photo|video][&q=<text>][&album=<id>][&ids=<id,id>]
+ *   One page of memories, newest first: { memories, hasMore, nextCursor, total? }. `total` is only sent with the first page.
+ * GET /circle-api?albumIds=<albumId>
+ *   Just the ids of every memory in an album: { ids }.
+ */
+async function memoriesPage(params: URLSearchParams) {
+  const db = adminClient()
+
+  if (params.has('albumIds')) {
+    const albumId = params.get('albumIds') ?? ''
+    if (!UUID.test(albumId)) return fail('Invalid album.')
+    const links = await selectAll((from, to) => db.from('album_memories').select('memory_id').eq('album_id', albumId).order('memory_id').range(from, to))
+    if (links.error) return loadFailed(links.error)
+    return Response.json({ ids: links.data!.map(r => r.memory_id as string) })
+  }
+
+  const album = params.get('album') ?? ''
+  if (album && !UUID.test(album)) return fail('Invalid album.')
+  const type = params.get('type')
+  const q = (params.get('q') ?? '').trim().slice(0, 100)
+  const before = params.get('before')
+  const cursor = before ? MEMORY_CURSOR.exec(before) : null
+  if (before && !cursor) return fail('Invalid page.')
+  const ids = params.get('ids')?.split(',').filter(Boolean) ?? null
+  if (ids && (ids.length > MEMORY_PAGE || ids.some(id => !UUID.test(id)))) return fail('Invalid selection.')
+
+  let query: any = db.from('memories')
+    .select(album ? '*, album_memories!inner(album_id)' : '*', before || ids ? {} : { count: 'exact' })
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+  if (ids) query = query.in('id', ids)
+  else query = query.limit(MEMORY_PAGE + 1) // one extra row tells us whether there is another page
+  if (album) query = query.eq('album_memories.album_id', album)
+  if (type === 'video') query = query.like('file_mime', 'video/%')
+  else if (type === 'photo') query = query.not('file_mime', 'like', 'video/%')
+  if (q) query = query.ilike('description', `%${q.replace(/[\\%_]/g, '\\$&')}%`)
+  if (cursor) query = query.or(olderThanCursor(cursor))
+
+  const [found, profiles] = await Promise.all([
+    query,
+    db.from('profiles').select(PROFILE_PUBLIC_COLUMNS).eq('status', 'approved').order('created_at').limit(200),
+  ])
+  if (found.error || profiles.error) return loadFailed(found.error ?? profiles.error)
+
+  const rows = (found.data ?? []) as Row[]
+  const shown = ids ? rows : rows.slice(0, MEMORY_PAGE)
+  const last = shown[shown.length - 1]
+
+  // Heart counts for just this page (one small query), instead of loading every reaction ever made.
+  const hearts = new Map<string, number>()
+  if (shown.length) {
+    const reactions = await db.from('reactions').select('memory_id').in('memory_id', shown.map(m => m.id as string))
+    if (reactions.error) return loadFailed(reactions.error)
+    ;(reactions.data as Row[]).forEach(r => hearts.set(r.memory_id, (hearts.get(r.memory_id) ?? 0) + 1))
+  }
+
+  const people = new Map((profiles.data as ProfileRow[]).map(p => [p.id, toPerson(p)]))
+  return Response.json({
+    memories: shown.map(m => toMemory(m, people, hearts)),
+    hasMore: !ids && rows.length > MEMORY_PAGE,
+    nextCursor: last ? `${last.created_at}|${last.id}` : null,
+    ...(before || ids ? {} : { total: found.count ?? shown.length }),
+  })
+}
+
+const toMemory = (m: Row, people: Map<string, ReturnType<typeof toPerson>>, hearts: Map<string, number>) => ({
+  id: m.id,
+  description: m.description ?? '',
+  date: m.date,
+  createdAt: m.created_at as string,
+  author: people.get(m.author_id),
+  reactions: hearts.get(m.id) ?? 0,
+  file: { id: m.id, url: mediaUrl(m.file_path), alt: m.file_alt ?? m.description ?? undefined, mimeType: m.file_mime },
+})
+
+export async function GET(request: Request) {
   const me = await getMember()
-  if (!me) return Response.json({ user: null, memories: [], members: [], reactions: [], albums: [], albumsReady: false, events: [], eventsReady: false })
+  const params = new URL(request.url).searchParams
+  const wantsMemories = params.has('memories') || params.has('albumIds')
+  if (!me) {
+    return Response.json(wantsMemories
+      ? { memories: [], ids: [], hasMore: false, nextCursor: null, total: 0 }
+      : { user: null, members: [], albums: [], albumsReady: false, events: [], eventsReady: false })
+  }
+  if (wantsMemories) return memoriesPage(params)
 
   const db = adminClient()
   // Everyone sees approved events. You also see your own pending/declined submissions; the admin also sees every pending one.
   const eventFilter = me.role === 'admin' ? `status.in.(approved,pending),author_id.eq.${me.id}` : `status.eq.approved,author_id.eq.${me.id}`
-  const [profiles, memories, reactions, albums, albumItems, events] = await Promise.all([
+  // This is the small "shell" the page re-fetches every few seconds. Memories are NOT in it (see memoriesPage), so it stays
+  // the same size no matter how many photos the circle has. Albums come with a count and a cover instead of every memory id.
+  const [profiles, albums, events] = await Promise.all([
     db.from('profiles').select(PROFILE_PUBLIC_COLUMNS).eq('status', 'approved').order('created_at').limit(200),
-    db.from('memories').select('*').order('created_at', { ascending: false }).limit(100),
-    // Chat messages and their reactions are served by /chat-api; this endpoint only needs memory reactions.
-    db.from('reactions').select('id,memory_id').not('memory_id', 'is', null).limit(5000),
-    db.from('albums').select('*').order('created_at', { ascending: false }).limit(100),
-    db.from('album_memories').select('album_id,memory_id,added_at').order('added_at', { ascending: false }).limit(5000),
+    selectAll((from, to) => db.from('albums').select('*, album_memories(count)').order('created_at', { ascending: false }).order('id').range(from, to)),
     db.from('events').select('*').or(eventFilter).order('event_date').order('event_time', { nullsFirst: true }).limit(1000),
   ])
-  if (profiles.error || memories.error || reactions.error) {
-    console.error('[circle-api]', profiles.error ?? memories.error ?? reactions.error)
-    return fail(setupHint(profiles.error ?? memories.error ?? reactions.error) ?? 'Could not load your circle.', 500)
-  }
+  if (profiles.error) return loadFailed(profiles.error)
 
   // Albums are optional: if the albums migration hasn't been applied yet, the rest of the app keeps working.
-  const albumsError = albums.error ?? albumItems.error
-  if (albumsError) console.error('[circle-api] albums unavailable (apply supabase/migrations/20260102000000_albums.sql):', albumsError.message)
-// Events are optional too: without the events migration the calendar still shows birthdays.
+  if (albums.error) console.error('[circle-api] albums unavailable (apply supabase/migrations/20260102000000_albums.sql):', albums.error.message)
+  // Events are optional too: without the events migration the calendar still shows birthdays.
   if (events.error) console.error('[circle-api] events unavailable (apply supabase/migrations/20260104000000_events.sql):', events.error.message)
-  const idsByAlbum = new Map<string, string[]>()
-  ;((albumItems.data as Row[] | null) ?? []).forEach(r => idsByAlbum.set(r.album_id, [...(idsByAlbum.get(r.album_id) ?? []), r.memory_id]))
+
+  // Album covers: the newest photo (not video) in each album, taken from the most recently added links.
+  const covers = new Map<string, Row>()
+  const albumRows = albums.error ? [] : (albums.data as Row[])
+  if (albumRows.length) {
+    const recent = await db.from('album_memories')
+      .select('album_id, memories!inner(id, description, file_path, file_mime)')
+      .not('memories.file_mime', 'like', 'video/%')
+      .order('added_at', { ascending: false })
+      .limit(Math.min(ROW_CHUNK, Math.max(20, albumRows.length * 5)))
+    if (recent.error) console.error('[circle-api] album covers unavailable:', recent.error.message)
+    else (recent.data as Row[]).forEach(r => { if (!covers.has(r.album_id)) covers.set(r.album_id, r.memories) })
+  }
 
   const people = new Map((profiles.data as ProfileRow[]).map(p => [p.id, toPerson(p)]))
   return Response.json({
     user: toPerson(me),
     welcome: [],
     members: [...people.values()],
-    memories: (memories.data as Row[]).map(m => ({
-      id: m.id,
-      description: m.description ?? '',
-      date: m.date,
-      author: people.get(m.author_id),
-      file: { id: m.id, url: mediaUrl(m.file_path), alt: m.file_alt ?? m.description ?? undefined, mimeType: m.file_mime },
-    })),
-    reactions: (reactions.data as Row[]).map(r => ({ id: r.id, memory: r.memory_id as string })),
     eventsReady: !events.error,
     events: events.error ? [] : (events.data as Row[]).map(e => toEvent(e, people.get(e.author_id))),
-    albumsReady: !albumsError,
-    albums: albumsError
-      ? []
-      : (albums.data as Row[]).map(a => ({
-          id: a.id,
-          title: a.title,
-          description: a.description ?? undefined,
-          createdAt: a.created_at,
-          authorId: a.author_id as string,
-          author: people.get(a.author_id),
-          memoryIds: idsByAlbum.get(a.id) ?? [],
-        })),
+    albumsReady: !albums.error,
+    albums: albumRows.map(a => {
+      const cover = covers.get(a.id)
+      return {
+        id: a.id,
+        title: a.title,
+        description: a.description ?? undefined,
+        createdAt: a.created_at,
+        authorId: a.author_id as string,
+        author: people.get(a.author_id),
+        memoryCount: Number(a.album_memories?.[0]?.count ?? 0),
+        cover: cover ? { id: cover.id, url: mediaUrl(cover.file_path), alt: cover.description ?? undefined, mimeType: cover.file_mime } : undefined,
+      }
+    }),
   })
 }
 
@@ -191,6 +297,8 @@ export async function POST(request: Request) {
         }
         if (me.avatar_path) await removeMedia([me.avatar_path])
       } else {
+        // Memories are only ever ADDED here. There is deliberately no retention limit and no pruning of older memories:
+        // the feed is unlimited and older photos are never deleted automatically (only their owner/admin can delete one).
         const { error } = await db.from('memories').insert({ author_id: me.id, description: text('description', 1000) || null, date: text('date', 10), file_path: path, file_mime: mime, file_alt: text('description', 200) || null })
         if (error) {
           await removeMedia([path])

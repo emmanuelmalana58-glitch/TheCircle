@@ -3,21 +3,25 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
 import PasswordInput from './password-input'
 import { Avatar, Icon, Lightbox, Modal, Photo, button, input, type IconName } from './ui'
-import type { Media, Memory, Person, RecordID } from './circle-types'
+import type { Media, Memory, Person } from './circle-types'
 import { useChat } from './_chat/use-chat'
 import { needsDirectUpload, uploadDirect } from '@/lib/upload-client'
 import { GroupChat } from './_chat/group-chat'
 import { ChatPreview } from './_chat/chat-preview'
+import { useMemoryFeed, type MemoryFeed } from './_memories/use-memory-feed'
+import { LoadMore } from './_memories/load-more'
 
-type Album = { id: string; title: string; description?: string; createdAt: string; authorId?: string; author?: Person; memoryIds: string[] }
-type Data = { user: Person | null; welcome: Media[]; memories: Memory[]; members: Person[]; reactions: { id: RecordID; memory?: RecordID }[]; albums: Album[]; albumsReady?: boolean; events: CircleEvent[]; eventsReady?: boolean }
+type Album = { id: string; title: string; description?: string; createdAt: string; authorId?: string; author?: Person; memoryCount: number; cover?: Media }
+type Data = { user: Person | null; welcome: Media[]; members: Person[]; albums: Album[]; albumsReady?: boolean; events: CircleEvent[]; eventsReady?: boolean }
 type EventStatus = 'pending' | 'approved' | 'rejected'
 type CircleEvent = { id: string; title: string; date: string; time?: string; category: string; notes?: string; status: EventStatus; authorId: string; author?: Person; createdAt: string }
 /** One thing drawn on the calendar: either a member's birthday (derived from profiles) or a stored event. */
 type CalItem = { key: string; kind: 'birthday' | 'event'; date: string; time?: string; title: string; category: string; notes?: string; person?: Person; author?: Person; event?: CircleEvent; status: EventStatus }
 const HERO_PHOTO: Media = { id: 'hero', url: 'https://images.unsplash.com/photo-1511632765486-a01980e01a18?w=1400&q=85', alt: 'Friends watching the sun set over the ocean' }
 const goLogin = () => window.location.assign('/login')
-const empty: Data = { user: null, welcome: [], memories: [], members: [], reactions: [], albums: [], events: [] }
+const empty: Data = { user: null, welcome: [], members: [], albums: [], events: [] }
+/** The server accepts at most this many memory ids per album request, so bigger selections are sent in several requests. */
+const ID_CHUNK = 200
 const VIEW_SLUG: Record<string, string> = { Home: '', Memories: 'memories', 'Group chat': 'group-chat', Calendar: 'calendar', Members: 'members' }
 const viewFromHash = () => (typeof window === 'undefined' ? 'Home' : Object.keys(VIEW_SLUG).find(v => VIEW_SLUG[v] && `#${VIEW_SLUG[v]}` === window.location.hash) ?? 'Home')
 const NAV: { name: string; icon: IconName }[] = [{ name: 'Home', icon: 'home' }, { name: 'Memories', icon: 'photo' }, { name: 'Group chat', icon: 'chat' }, { name: 'Calendar', icon: 'calendar' }, { name: 'Members', icon: 'users' }]
@@ -71,7 +75,7 @@ export default function Circle() {
   const [evNotes, setEvNotes] = useState('')
   const [reviewing, setReviewing] = useState<string | null>(null)
   // The viewer remembers which list it was opened from (a tab's results or one album), so ‹ › stay inside that list.
-  const [lightbox, setLightbox] = useState<{ ids: string[]; id: string } | null>(null)
+  const [lightbox, setLightbox] = useState<{ source: 'feed' | 'album'; id: string } | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [openAlbumId, setOpenAlbumId] = useState<string | null>(null)
@@ -81,10 +85,32 @@ export default function Circle() {
   const menuBtn = useRef<HTMLButtonElement>(null)
   const drawerRef = useRef<HTMLDivElement>(null)
   const close = useCallback(() => { setModal(null); setLightbox(null) }, [])
-  const refresh = useCallback(async () => {
+  // The "shell" (profile, members, albums, events) is small and re-read every few seconds. Memories are NOT part of it: they are
+  // loaded page by page by the feeds below, so the number of photos never changes how much each refresh downloads.
+  const loadShell = useCallback(async () => {
     try { const res = await fetch('/circle-api'); if (!res.ok) return; const json: Data = await res.json(); if (!json.user) { window.location.replace('/login'); return } setData(json) } catch { setNotice('Connection interrupted. Please try again.') }
   }, [])
-  useEffect(() => { void refresh(); const timer = setInterval(refresh, 7000); return () => clearInterval(timer) }, [refresh])
+  const feedsRefresh = useRef<() => Promise<void>>(async () => {})
+  /** Re-reads the shell and the newest page of every memory list that is on screen (call after anything that changes them). */
+  const refresh = useCallback(async () => { await Promise.all([loadShell(), feedsRefresh.current()]) }, [loadShell])
+  useEffect(() => { void loadShell(); const timer = setInterval(loadShell, 7000); return () => clearInterval(timer) }, [loadShell])
+  // ---- Memory lists (unlimited, loaded one page at a time)
+  const showAlbums = view === 'Memories' && tab === 'Albums'
+  const [search, setSearch] = useState('')
+  useEffect(() => { const timer = setTimeout(() => setSearch(query.trim()), 300); return () => clearTimeout(timer) }, [query])
+  const feed = useMemoryFeed({ enabled: !!data.user && (view === 'Home' || view === 'Memories') && !showAlbums, type: tab === 'Videos' ? 'video' : tab === 'Photos' ? 'photo' : undefined, q: search })
+  const albumFeed = useMemoryFeed({ enabled: !!data.user && showAlbums && !!openAlbumId, album: openAlbumId })
+  const pickFeed = useMemoryFeed({ enabled: !!data.user && (modal === 'album' || modal === 'album-add') })
+  useEffect(() => { feedsRefresh.current = async () => { await Promise.all([feed.refresh(), albumFeed.refresh(), pickFeed.refresh()]) } })
+  // Which memories an album already holds (ids only), so the "add to album" picker can leave them out however many there are.
+  const [inAlbum, setInAlbum] = useState<Set<string>>(new Set())
+  useEffect(() => {
+    setInAlbum(new Set())
+    if (modal !== 'album-add' || !openAlbumId) return
+    let cancelled = false
+    fetch(`/circle-api?albumIds=${encodeURIComponent(openAlbumId)}`).then(res => (res.ok ? res.json() : null)).then(json => { if (!cancelled && json?.ids) setInAlbum(new Set<string>(json.ids)) }).catch(() => {})
+    return () => { cancelled = true }
+  }, [modal, openAlbumId])
   // Live group chat (messages, reactions, polls, presence) shared by the home preview, the nav badge and the full view.
   const chat = useChat(data.user, {
     active: view === 'Group chat',
@@ -131,10 +157,16 @@ export default function Circle() {
   function goTo(name: string) { setView(name); setMenuOpen(false); setOpenAlbumId(null); if (name !== 'Memories' && tab === 'Albums') setTab('All memories') }
   async function signOut() { const out = new FormData(); out.set('action', 'logout'); await fetch('/auth-api', { method: 'POST', body: out }); window.location.assign('/login') }
   async function albumRequest(kind: string, fields: Record<string, string>, ids: string[] = []) {
-    const form = new FormData(); form.set('action', kind)
-    Object.entries(fields).forEach(([key, value]) => form.set(key, value))
-    ids.forEach(id => form.append('memory', id))
-    return mutate(form)
+    const send = (k: string, f: Record<string, string>, part: string[]) => {
+      const form = new FormData(); form.set('action', k)
+      Object.entries(f).forEach(([key, value]) => form.set(key, value))
+      part.forEach(id => form.append('memory', id))
+      return mutate(form)
+    }
+    const result = await send(kind, fields, ids.slice(0, ID_CHUNK))
+    const albumId = kind === 'create_album' ? result.id : fields.album
+    for (let i = ID_CHUNK; albumId && i < ids.length; i += ID_CHUNK) await send('album_add', { album: albumId }, ids.slice(i, i + ID_CHUNK))
+    return kind === 'album_add' && ids.length > ID_CHUNK ? { ...result, message: `Added ${ids.length} memories to the album.` } : result
   }
   function openCreateAlbum() {
     if (!data.user) { goLogin(); return }
@@ -157,7 +189,7 @@ export default function Circle() {
     catch (e) { setNotice((e as Error).message) } finally { setBusy(false) }
   }
   async function removeFromAlbum(albumId: string, memoryId: string) {
-    try { const result = await albumRequest('album_remove', { album: albumId, memory: memoryId }); setNotice(result.message || 'Removed.'); await refresh() }
+    try { const result = await albumRequest('album_remove', { album: albumId, memory: memoryId }); setNotice(result.message || 'Removed.'); albumFeed.remove(memoryId); await refresh() }
     catch (e) { setNotice((e as Error).message) }
   }
   const isAlbumCreator = (album: Album) => !!data.user && !!album.authorId && album.authorId === String(data.user.id)
@@ -183,12 +215,12 @@ export default function Circle() {
     try {
       const form = new FormData(); form.set('action', 'delete_memory'); form.set('memory', String(memory.id))
       const result = await mutate(form)
-      setLightbox(null); setPicked(old => old.filter(id => id !== String(memory.id)))
+      const gone = String(memory.id); feed.remove(gone); albumFeed.remove(gone); pickFeed.remove(gone)
+      setLightbox(null); setPicked(old => old.filter(id => id !== gone))
       setNotice(result.message || 'Deleted.'); await refresh()
     } catch (e) { setNotice((e as Error).message) } finally { setDeleting(false) }
   }
   const canManage = (album: Album) => !!data.user && (album.author?.id === data.user.id || data.user.role === 'admin')
-  const showAlbums = view === 'Memories' && tab === 'Albums'
   async function mutate(form: FormData) {
     const res = await fetch('/circle-api', { method: 'POST', body: form })
     const result = await res.json()
@@ -219,13 +251,19 @@ export default function Circle() {
     catch (err) { setNotice((err as Error).message) } finally { setBusy(false) }
   }
   // Lightbox navigation: ids that still exist, the current position, and the neighbours.
-  const viewerIds = lightbox ? lightbox.ids.filter(id => data.memories.some(m => String(m.id) === id)) : []
+  // The viewer steps through whichever list it was opened from (the feed or one album), including pages loaded since it opened.
+  const lightFeed: MemoryFeed = lightbox?.source === 'album' ? albumFeed : feed
+  const viewerIds = lightbox ? lightFeed.items.map(m => String(m.id)) : []
   const viewerIndex = lightbox ? viewerIds.indexOf(lightbox.id) : -1
-  const viewerMemory = viewerIndex >= 0 ? data.memories.find(m => String(m.id) === lightbox!.id) : undefined
-  const viewerGo = (delta: number) => { const id = viewerIds[viewerIndex + delta]; return id && lightbox ? () => setLightbox({ ids: lightbox.ids, id }) : undefined }
-  const viewerPreload = [-1, 1].map(d => data.memories.find(m => String(m.id) === viewerIds[viewerIndex + d])?.file).filter(f => f?.url && !f.mimeType?.startsWith('video')).map(f => f!.url!)
-  useEffect(() => { if (lightbox && data.memories.length && !viewerMemory) setLightbox(null) }, [lightbox, viewerMemory, data.memories.length])
-  const memories = data.memories.filter(m => (m.description || '').toLowerCase().includes(query.toLowerCase()) && (tab === 'Videos' ? m.file?.mimeType?.startsWith('video') : tab === 'Photos' ? !m.file?.mimeType?.startsWith('video') : true))
+  const viewerMemory = viewerIndex >= 0 ? lightFeed.items[viewerIndex] : undefined
+  const viewerGo = (delta: number) => { const id = viewerIds[viewerIndex + delta]; return id && lightbox ? () => setLightbox({ source: lightbox.source, id }) : undefined }
+  const viewerPreload = [-1, 1].map(d => lightFeed.items[viewerIndex + d]?.file).filter(f => f?.url && !f.mimeType?.startsWith('video')).map(f => f!.url!)
+  useEffect(() => { if (lightbox && lightFeed.items.length && !viewerMemory) setLightbox(null) }, [lightbox, viewerMemory, lightFeed.items.length])
+  // Near the end of what is loaded, fetch the next page so ‹ › never runs out while there are more memories.
+  const viewerNeedsMore = !!lightbox && viewerIndex >= 0 && viewerIndex >= viewerIds.length - 3 && lightFeed.hasMore
+  const loadMoreForViewer = lightFeed.loadMore
+  useEffect(() => { if (viewerNeedsMore) void loadMoreForViewer() }, [viewerNeedsMore, viewerIds.length, loadMoreForViewer])
+  const memories = feed.items // already filtered (search text and Photos/Videos tab) by the server
   // ---- Calendar data
   const myId = data.user ? String(data.user.id) : ''
   const isAdmin = data.user?.role === 'admin'
@@ -317,16 +355,16 @@ export default function Circle() {
           <section className="min-w-0">
             {view === 'Home' && <div className="relative mb-7 min-h-[300px] overflow-hidden rounded-[22px] bg-[#435a4c] md:min-h-[340px]">
               <div className="absolute inset-0">
-                <Photo media={HERO_PHOTO} className="h-full w-full" />
+                <Photo media={HERO_PHOTO} className="h-full w-full" eager />
               </div>
               <div className="absolute inset-0 bg-gradient-to-r from-[#182e29]/85 via-[#1b3028]/40 to-transparent" />
               <div className="relative flex min-h-[340px] max-w-md flex-col items-start justify-center p-7 text-white md:p-9"><span className="mb-5 flex items-center gap-2 rounded-full border border-white/50 bg-[#20392c]/50 px-3 py-1.5 text-xs font-medium"><Icon name="heart" className="h-3.5 w-3.5" />Made of moments like these</span><h2 className="font-heading text-[34px] font-semibold leading-[1.23] tracking-[-1px]">Same people.<br />A thousand stories.</h2><p className="mt-3 max-w-[270px] text-sm leading-relaxed text-white">Some things are too good to disappear in a camera roll.</p><button onClick={() => setModal('upload')} className="mt-6 inline-flex min-h-11 items-center gap-3 rounded-xl bg-white px-4 text-sm font-semibold text-[#394535]">{data.user ? 'Add your next chapter' : 'Make yourself at home'}<Icon name="arrow" className="h-4 w-4" /></button></div>
               <span className="absolute bottom-5 right-5 hidden rounded-full bg-[#23382d]/75 px-3 py-1.5 text-xs text-white md:block">A place for all of us</span>
             </div>}
             {(view === 'Home' || view === 'Memories') && <>
-              <div className="mb-5 flex items-center justify-between"><h2 className="font-heading text-xl font-bold tracking-tight">Fresh from the circle <span className="ml-1 text-sm font-normal text-[#747c6d]">{data.memories.length > 0 ? data.memories.length : ''}</span></h2><button className="flex min-h-11 items-center gap-1 text-sm text-[#65715c]" onClick={() => { setTab(tab === 'Photos' ? 'All memories' : 'Photos') }}><Icon name="grid" className="h-4 w-4" /><span className="hidden sm:inline">Gallery view</span></button></div>
+              <div className="mb-5 flex items-center justify-between"><h2 className="font-heading text-xl font-bold tracking-tight">Fresh from the circle <span className="ml-1 text-sm font-normal text-[#747c6d]">{feed.total ? feed.total : ''}</span></h2><button className="flex min-h-11 items-center gap-1 text-sm text-[#65715c]" onClick={() => { setTab(tab === 'Photos' ? 'All memories' : 'Photos') }}><Icon name="grid" className="h-4 w-4" /><span className="hidden sm:inline">Gallery view</span></button></div>
               <div role="tablist" aria-label="Memory type" className="mb-5 flex flex-wrap items-center gap-2">{(view === 'Memories' ? ['All memories', 'Photos', 'Videos', 'Albums'] : ['All memories', 'Photos', 'Videos']).map(t => <button key={t} role="tab" aria-selected={tab === t} onClick={() => { setTab(t); setOpenAlbumId(null) }} className={`min-h-11 rounded-full px-4 text-sm ${tab === t ? 'bg-[#e8eddf] font-semibold text-[#465c36]' : 'text-[#70776a] hover:bg-[#edf0e7]'}`}>{t}</button>)}{view === 'Memories' ? <button type="button" onClick={openCreateAlbum} className="ml-auto inline-flex min-h-11 items-center gap-2 rounded-full border border-[#e4e7de] bg-white px-4 text-sm font-semibold text-[#a54432] hover:bg-[#f9e6df]"><Icon name="plus" className="h-4 w-4" />New album</button> : <span className="ml-auto text-xs text-[#6a7363]">Newest first ↓</span>}</div>
-              {showAlbums ? Albums() : memories.length ? <div className="grid gap-5 sm:grid-cols-2">{memories.map(memory => renderMemory(memory, memories))}</div> : data.user ? <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="photo" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">{query ? 'No matching memories' : 'Every circle starts with a moment.'}</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Share the first photo. You’ll be glad you kept it.</p><button className={button} onClick={() => setModal('upload')}>Share your first memory</button></div> : <div className="grid gap-5 sm:grid-cols-2">{data.welcome.slice(1, 3).map((media, i) => <div key={media.id} className="overflow-hidden rounded-2xl border border-[#e3e7dc] bg-white"><Photo media={media} className="h-[215px] w-full" /><div className="p-4"><p className="font-heading text-base font-bold">{i === 0 ? 'For the spontaneous weekends' : 'And the everyday kind of magic'}</p><p className="mt-1.5 text-sm text-[#6d7566]">{i === 0 ? 'The best plans aren’t always planned.' : 'Not perfect. Just perfectly us.'}</p><button onClick={() => setModal('register')} className="mt-3 flex min-h-11 items-center gap-2 text-sm font-medium text-[#a54c37]">Start making memories<Icon name="arrow" className="h-4 w-4" /></button></div></div>)}</div>}
+              {showAlbums ? Albums() : memories.length ? <><div className="grid gap-5 sm:grid-cols-2">{memories.map(memory => renderMemory(memory, 'feed'))}</div><LoadMore feed={feed} /></> : data.user && !feed.loaded ? <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading memories…</p> : data.user ? <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="photo" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">{query ? 'No matching memories' : 'Every circle starts with a moment.'}</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Share the first photo. You’ll be glad you kept it.</p><button className={button} onClick={() => setModal('upload')}>Share your first memory</button></div> : <div className="grid gap-5 sm:grid-cols-2">{data.welcome.slice(1, 3).map((media, i) => <div key={media.id} className="overflow-hidden rounded-2xl border border-[#e3e7dc] bg-white"><Photo media={media} className="h-[215px] w-full" /><div className="p-4"><p className="font-heading text-base font-bold">{i === 0 ? 'For the spontaneous weekends' : 'And the everyday kind of magic'}</p><p className="mt-1.5 text-sm text-[#6d7566]">{i === 0 ? 'The best plans aren’t always planned.' : 'Not perfect. Just perfectly us.'}</p><button onClick={() => setModal('register')} className="mt-3 flex min-h-11 items-center gap-2 text-sm font-medium text-[#a54c37]">Start making memories<Icon name="arrow" className="h-4 w-4" /></button></div></div>)}</div>}
               {!data.user && <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#e1e5d8] bg-[#f0f3e9] p-5"><div><p className="text-sm font-semibold">Your people are one invitation away.</p><p className="mt-1 text-sm text-[#66725b]">Join the circle to share, chat, and stay close.</p></div><button onClick={() => setModal('register')} className="min-h-11 text-sm font-semibold text-[#9e4b38]">Join our circle →</button></div>}
             </>}
             {view === 'Calendar' && <div className="rounded-2xl border border-[#e2e6d9] bg-white p-3 sm:p-5 md:p-7">
@@ -374,8 +412,8 @@ export default function Circle() {
         </div>
       </div>
     </div>}
-    {modal === 'album' && <Modal title="New album" close={close}><div className="space-y-4"><label className="block text-sm">Album name<input className={`${input} mt-2`} value={albumTitle} maxLength={80} placeholder="Summer trip, Game nights…" onChange={e => setAlbumTitle(e.target.value)} /></label><label className="block text-sm">Description <span className="text-[#727b69]">(optional)</span><textarea className={`${input} mt-2`} value={albumDesc} maxLength={500} placeholder="What’s this album about?" onChange={e => setAlbumDesc(e.target.value)} /></label><div><p className="mb-2 text-sm">Add memories <span className="text-[#727b69]">({picked.length} selected)</span></p>{renderPicker(data.memories)}</div><button disabled={busy || !albumTitle.trim()} onClick={createAlbum} className={`${button} w-full disabled:cursor-not-allowed disabled:bg-stone-200`}>{busy ? 'Creating…' : picked.length ? `Create album with ${picked.length} ${picked.length === 1 ? 'memory' : 'memories'}` : 'Create album'}</button></div></Modal>}
-    {modal === 'album-add' && openAlbumId && (() => { const album = data.albums.find(a => a.id === openAlbumId); if (!album) return null; return <Modal title={`Add to “${album.title}”`} close={close}>{renderPicker(data.memories.filter(m => !album.memoryIds.includes(String(m.id))))}<button disabled={busy || !picked.length} onClick={() => addToAlbum(album.id)} className={`${button} mt-5 w-full disabled:cursor-not-allowed disabled:bg-stone-200`}>{busy ? 'Adding…' : `Add ${picked.length || ''} ${picked.length === 1 ? 'memory' : 'memories'}`}</button></Modal> })()}
+    {modal === 'album' && <Modal title="New album" close={close}><div className="space-y-4"><label className="block text-sm">Album name<input className={`${input} mt-2`} value={albumTitle} maxLength={80} placeholder="Summer trip, Game nights…" onChange={e => setAlbumTitle(e.target.value)} /></label><label className="block text-sm">Description <span className="text-[#727b69]">(optional)</span><textarea className={`${input} mt-2`} value={albumDesc} maxLength={500} placeholder="What’s this album about?" onChange={e => setAlbumDesc(e.target.value)} /></label><div><p className="mb-2 text-sm">Add memories <span className="text-[#727b69]">({picked.length} selected)</span></p>{renderPicker(pickFeed.items, pickFeed)}</div><button disabled={busy || !albumTitle.trim()} onClick={createAlbum} className={`${button} w-full disabled:cursor-not-allowed disabled:bg-stone-200`}>{busy ? 'Creating…' : picked.length ? `Create album with ${picked.length} ${picked.length === 1 ? 'memory' : 'memories'}` : 'Create album'}</button></div></Modal>}
+    {modal === 'album-add' && openAlbumId && (() => { const album = data.albums.find(a => a.id === openAlbumId); if (!album) return null; return <Modal title={`Add to “${album.title}”`} close={close}>{renderPicker(pickFeed.items.filter(m => !inAlbum.has(String(m.id))), pickFeed)}<button disabled={busy || !picked.length} onClick={() => addToAlbum(album.id)} className={`${button} mt-5 w-full disabled:cursor-not-allowed disabled:bg-stone-200`}>{busy ? 'Adding…' : `Add ${picked.length || ''} ${picked.length === 1 ? 'memory' : 'memories'}`}</button></Modal> })()}
     {modal === 'album-edit' && openAlbumId && (() => { const album = data.albums.find(a => a.id === openAlbumId); if (!album || !isAlbumCreator(album)) return null; return <Modal title="Edit album" close={close}><form onSubmit={e => { e.preventDefault(); void saveAlbum(album.id) }} className="space-y-4"><label className="block text-sm">Album name<input className={`${input} mt-2`} value={albumTitle} maxLength={80} required placeholder="Summer trip, Game nights…" onChange={e => setAlbumTitle(e.target.value)} /></label><label className="block text-sm">Description <span className="text-[#727b69]">(optional)</span><textarea className={`${input} mt-2`} rows={4} value={albumDesc} maxLength={500} placeholder="What’s this album about?" onChange={e => setAlbumDesc(e.target.value)} /></label><button disabled={busy || !albumTitle.trim()} className={`${button} w-full disabled:cursor-not-allowed disabled:bg-stone-200`}>{busy ? 'Saving…' : 'Save changes'}</button></form></Modal> })()}
     {modal === 'event' && data.user && <Modal title={isAdmin ? 'Add an event' : 'Propose an event'} close={close}>
       <form onSubmit={submitEvent} className="space-y-4">
@@ -399,7 +437,7 @@ export default function Circle() {
         <div><label htmlFor="pw-confirm" className="block text-sm">Confirm new password</label><PasswordInput id="pw-confirm" name="confirmPassword" className={input} wrapperClassName="mt-2" autoComplete="new-password" minLength={8} required /></div>
         <button className={button} disabled={busy}>{busy ? 'Updating…' : 'Update password'}</button></form>
       <button className="mt-5 min-h-11 text-sm text-[#a34230]" onClick={signOut}>Sign out of Circle</button></Modal>}
-    {viewerMemory && <Lightbox memory={viewerMemory} close={close} deleting={deleting} position={{ index: viewerIndex, total: viewerIds.length }} onPrev={viewerGo(-1)} onNext={viewerGo(1)} preload={viewerPreload} onDelete={ownsMemory(viewerMemory) ? () => deleteMemory(viewerMemory) : undefined} />}
+    {viewerMemory && <Lightbox memory={viewerMemory} close={close} deleting={deleting} position={{ index: viewerIndex, total: lightFeed.total ?? viewerIds.length }} onPrev={viewerGo(-1)} onNext={viewerGo(1)} preload={viewerPreload} onDelete={ownsMemory(viewerMemory) ? () => deleteMemory(viewerMemory) : undefined} />}
   </div>
 
   function renderEventCard(item: CalItem, opts: { showDate?: boolean; clamp?: boolean } = {}) {
@@ -459,39 +497,40 @@ export default function Circle() {
       </section>}
     </aside>
   }
-  function renderMemory(memory: Memory, list: Memory[], inAlbum?: Album) {
-    return <article key={memory.id} className="overflow-hidden rounded-2xl border border-[#e4e7dd] bg-white"><button aria-label={`Open ${memory.description || 'memory'} full screen`} className="block w-full cursor-zoom-in" onClick={() => setLightbox({ ids: list.map(m => String(m.id)), id: String(memory.id) })}>{memory.file?.mimeType?.startsWith('video') ? <div className="flex h-56 items-center justify-center bg-[#e9ede3] text-sm">Play video →</div> : <Photo media={memory.file} className="h-56 w-full" />}</button><div className="p-4"><div className="flex items-center gap-2"><Avatar person={memory.author} small /><p className="text-sm font-semibold">{memory.author?.name || 'Circle'}</p><span className="ml-auto text-xs text-[#71796a]">{new Date(memory.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span></div>{memory.description ? <p className="my-3 text-sm">{memory.description}</p> : <div className="h-3" />}<div className="flex items-center justify-between border-t border-[#edf0e7] pt-2"><button aria-label="Love this memory" className="flex min-h-11 items-center gap-2 text-sm text-[#a85540]" onClick={() => action('react', { memory: String(memory.id) })}><Icon name="heart" />{data.reactions.filter(r => String(r.memory) === String(memory.id)).length || 'Be the first'}</button>{memory.file?.url && <a href={`${memory.file.url}?download=1`} download className="flex h-11 w-11 items-center justify-center" aria-label="Download memory"><Icon name="download" /></a>}{inAlbum && canManage(inAlbum) && <button aria-label="Remove from album" title="Remove from album" className="flex h-11 w-11 items-center justify-center text-[#8a5a4c]" onClick={() => removeFromAlbum(inAlbum.id, String(memory.id))}><Icon name="trash" className="h-4 w-4" /></button>}</div></div></article>
+  function renderMemory(memory: Memory, source: 'feed' | 'album', inAlbum?: Album) {
+    return <article key={memory.id} className="overflow-hidden rounded-2xl border border-[#e4e7dd] bg-white"><button aria-label={`Open ${memory.description || 'memory'} full screen`} className="block w-full cursor-zoom-in" onClick={() => setLightbox({ source, id: String(memory.id) })}>{memory.file?.mimeType?.startsWith('video') ? <div className="flex h-56 items-center justify-center bg-[#e9ede3] text-sm">Play video →</div> : <Photo media={memory.file} className="h-56 w-full" />}</button><div className="p-4"><div className="flex items-center gap-2"><Avatar person={memory.author} small /><p className="text-sm font-semibold">{memory.author?.name || 'Circle'}</p><span className="ml-auto text-xs text-[#71796a]">{new Date(memory.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span></div>{memory.description ? <p className="my-3 text-sm">{memory.description}</p> : <div className="h-3" />}<div className="flex items-center justify-between border-t border-[#edf0e7] pt-2"><button aria-label="Love this memory" className="flex min-h-11 items-center gap-2 text-sm text-[#a85540]" onClick={async () => { if (await action('react', { memory: String(memory.id) })) await (source === 'album' ? albumFeed : feed).refreshOne(String(memory.id)) }}><Icon name="heart" />{memory.reactions || 'Be the first'}</button>{memory.file?.url && <a href={`${memory.file.url}?download=1`} download className="flex h-11 w-11 items-center justify-center" aria-label="Download memory"><Icon name="download" /></a>}{inAlbum && canManage(inAlbum) && <button aria-label="Remove from album" title="Remove from album" className="flex h-11 w-11 items-center justify-center text-[#8a5a4c]" onClick={() => removeFromAlbum(inAlbum.id, String(memory.id))}><Icon name="trash" className="h-4 w-4" /></button>}</div></div></article>
   }
 
-  function renderPicker(items: Memory[]) {
-    if (!items.length) return <p className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">{data.memories.length ? 'Every memory is already in this album.' : 'Share a memory first, then you can group memories into albums.'}</p>
-    return <div className="grid max-h-[40vh] grid-cols-3 gap-2 overflow-y-auto sm:grid-cols-4">{items.map(m => {
+  function renderPicker(items: Memory[], list: MemoryFeed) {
+    if (!list.loaded) return <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading memories…</p>
+    if (!items.length && !list.hasMore) return <p className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">{list.total ? 'Every memory is already in this album.' : 'Share a memory first, then you can group memories into albums.'}</p>
+    return <div className="max-h-[40vh] overflow-y-auto"><div className="grid grid-cols-3 gap-2 sm:grid-cols-4">{items.map(m => {
       const id = String(m.id), on = picked.includes(id), video = m.file?.mimeType?.startsWith('video')
       return <button key={id} type="button" aria-pressed={on} aria-label={`${on ? 'Deselect' : 'Select'} ${m.description || 'memory'}`} onClick={() => setPicked(old => on ? old.filter(x => x !== id) : [...old, id])} className={`relative overflow-hidden rounded-xl border-2 ${on ? 'border-[#d9715c]' : 'border-transparent'}`}>
         {video ? <div className="flex h-20 items-center justify-center bg-[#e9ede3] text-xs sm:h-24">Video</div> : <Photo media={m.file} className="h-20 w-full sm:h-24" />}
         {on && <span className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#d9715c] text-xs text-white">✓</span>}
       </button>
-    })}</div>
+    })}</div><LoadMore feed={list} /></div>
   }
 
   function Albums() {
     const album = data.albums.find(a => a.id === openAlbumId)
     if (album) {
-      const items = album.memoryIds.map(id => data.memories.find(m => String(m.id) === id)).filter((m): m is Memory => !!m)
+      const items = albumFeed.items
       return <div>
         <button type="button" onClick={() => setOpenAlbumId(null)} className="mb-4 flex min-h-11 items-center gap-2 text-sm font-medium text-[#65715c]"><Icon name="arrow" className="h-4 w-4 rotate-180" />All albums</button>
-        <div className="mb-5 flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><h2 className="font-heading text-2xl font-bold tracking-tight">{album.title}</h2>{album.description && <p className="mt-1 text-sm text-[#6f7768]">{album.description}</p>}<p className="mt-2 text-xs text-[#727b69]">{album.memoryIds.length} {album.memoryIds.length === 1 ? 'memory' : 'memories'}{album.author ? ` · by ${album.author.name}` : ''}</p></div>
+        <div className="mb-5 flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><h2 className="font-heading text-2xl font-bold tracking-tight">{album.title}</h2>{album.description && <p className="mt-1 text-sm text-[#6f7768]">{album.description}</p>}<p className="mt-2 text-xs text-[#727b69]">{album.memoryCount} {album.memoryCount === 1 ? 'memory' : 'memories'}{album.author ? ` · by ${album.author.name}` : ''}</p></div>
           <div className="flex flex-wrap gap-2"><button type="button" className={button} onClick={() => { setPicked([]); setModal('album-add') }}><Icon name="plus" className="h-4 w-4" />Add memories</button>{isAlbumCreator(album) && <button type="button" aria-label="Edit album name and description" className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[#e4e7de] bg-white px-4 text-sm font-semibold text-[#465c36]" onClick={() => openEditAlbum(album)}><Icon name="edit" className="h-4 w-4" />Edit</button>}{canManage(album) && <button type="button" aria-label="Delete album" className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[#e4e7de] bg-white px-4 text-sm font-semibold text-[#a34230]" onClick={() => deleteAlbum(album)}><Icon name="trash" className="h-4 w-4" />Delete</button>}</div></div>
-        {items.length ? <div className="grid gap-5 sm:grid-cols-2">{items.map(m => renderMemory(m, items, album))}</div> : <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="album" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">This album is empty.</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Add a few memories to fill it up.</p><button type="button" className={button} onClick={() => { setPicked([]); setModal('album-add') }}>Add memories</button></div>}
+        {items.length ? <><div className="grid gap-5 sm:grid-cols-2">{items.map(m => renderMemory(m, 'album', album))}</div><LoadMore feed={albumFeed} /></> : !albumFeed.loaded && album.memoryCount > 0 ? <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading this album…</p> : <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="album" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">This album is empty.</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Add a few memories to fill it up.</p><button type="button" className={button} onClick={() => { setPicked([]); setModal('album-add') }}>Add memories</button></div>}
       </div>
     }
     const list = data.albums.filter(a => a.title.toLowerCase().includes(query.toLowerCase()))
     if (!list.length) return <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="album" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">{query ? 'No matching albums' : 'No albums yet.'}</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">{data.albumsReady === false ? 'Albums need a one-time database update (apply supabase/migrations/20260102000000_albums.sql).' : 'Group your favourite moments into an album, like “Beach weekend”.'}</p><button type="button" className={button} onClick={openCreateAlbum}>Create your first album</button></div>
     return <div className="grid gap-5 sm:grid-cols-2">{list.map(a => {
-      const cover = a.memoryIds.map(id => data.memories.find(m => String(m.id) === id)).find(m => m && !m.file?.mimeType?.startsWith('video'))
+      const cover = a.cover
       return <button key={a.id} type="button" onClick={() => setOpenAlbumId(a.id)} className="overflow-hidden rounded-2xl border border-[#e4e7dd] bg-white text-left transition hover:shadow-md">
-        {cover ? <Photo media={cover.file} className="h-44 w-full" /> : <div className="flex h-44 items-center justify-center bg-[#eee8df] text-[#846c5c]"><Icon name="album" className="h-9 w-9" /></div>}
-        <div className="p-4"><p className="truncate font-heading text-base font-bold">{a.title}</p><p className="mt-1 text-xs text-[#727b69]">{a.memoryIds.length} {a.memoryIds.length === 1 ? 'memory' : 'memories'}{a.author ? ` · ${a.author.name}` : ''}</p></div>
+        {cover ? <Photo media={cover} className="h-44 w-full" /> : <div className="flex h-44 items-center justify-center bg-[#eee8df] text-[#846c5c]"><Icon name="album" className="h-9 w-9" /></div>}
+        <div className="p-4"><p className="truncate font-heading text-base font-bold">{a.title}</p><p className="mt-1 text-xs text-[#727b69]">{a.memoryCount} {a.memoryCount === 1 ? 'memory' : 'memories'}{a.author ? ` · ${a.author.name}` : ''}</p></div>
       </button>
     })}</div>
   }

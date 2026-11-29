@@ -78,6 +78,13 @@ folder with `storageQuotaExceeded`. Pick one:
 
 **Hosting (Vercel):** Vercel caps request bodies at about 4.5 MB, so files over 3.5 MB are uploaded in 3 MiB chunks via `/upload-api` and `/upload-api/chunk`. Downloads/videos are streamed through `/circle-media`.
 
+### Unlimited memories
+
+The memories feed has **no size limit** and older memories are **never deleted automatically**. The feed loads newest-first, 48 at a time
+(infinite scroll, with a "Load more memories" button as a fallback), and search / the Photos & Videos tabs are applied by the server across
+everything. Photos are only ever deleted by the person who shared them (or the admin). Run
+`supabase/migrations/20260106000000_unlimited_memories_feed.sql` once on an existing database; it only adds two indexes.
+
 ### Albums
 
 Albums (Memories -> **Albums** tab -> **New album**) need `supabase/migrations/20260102000000_albums.sql`.

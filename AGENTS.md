@@ -17,6 +17,10 @@ Backend is **Supabase** (Auth + Postgres + Storage). Payload CMS has been remove
   `parseMentions` in `src/lib/chat-shared.ts`), `client_id` (idempotent retries). Reactions are one row per (author, message, emoji). Schema: `20260105000000_group_chat.sql`.
   UI lives in `src/app/(frontend)/_chat/` (`use-chat.ts` state + polling, `group-chat.tsx`, `message-row.tsx`, `composer.tsx`, `voice.tsx`, `poll.tsx`, `mention-textarea.tsx`, `chat-preview.tsx`);
   shared UI primitives (Icon, Avatar, Modal, Lightbox) are in `ui.tsx`, shared types in `circle-types.ts`.
+- **Memories are unlimited and never auto-deleted.** Do not add `.limit(<n>)` caps, retention/pruning, "keep the newest N", or cron/trigger cleanup for `memories` or their Drive files.
+  The feed is paged, not truncated: `circle-api` `GET ?memories=1` (48 per page, keyset cursor `created_at|id`, server-side `q` / `type` / `album` filters), consumed by `_memories/use-memory-feed.ts`
+  (merges the newest page on each poll, keeps older pages loaded) + `_memories/load-more.tsx` (infinite scroll). The plain `GET /circle-api` poll is a small shell (members, albums with count + cover, events) and must NOT include every memory.
+  Admin lists page the same way (`admin-api` `?memoriesBefore=`). Only the uploader/admin can delete a memory, by hand.
 - Tables have RLS enabled with no policies: all data access is server-side with the service-role key.
   Never expose `SUPABASE_SERVICE_ROLE_KEY` to the browser.
 - Admin accounts are created with `npm run create-admin -- <email> <password> [name]`.

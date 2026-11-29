@@ -11,6 +11,7 @@ type Data = {
   stats: { members: number; pending: number; memories: number; messages: number; pendingEvents: number }
   members: Member[]
   memories: MemoryItem[]
+  memoriesHasMore?: boolean
   messages: MessageItem[]
   events: EventItem[]
   eventsReady?: boolean
@@ -43,6 +44,9 @@ export default function AdminDashboard() {
   const [notice, setNotice] = useState('')
   const [pending, setPending] = useState<string | null>(null)
   const [loadError, setLoadError] = useState('')
+  // Older memories loaded with "Load more", kept apart from the newest page so refreshing after an action doesn't lose them.
+  const [olderMemories, setOlderMemories] = useState<{ items: MemoryItem[]; hasMore: boolean } | null>(null)
+  const [loadingMemories, setLoadingMemories] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -63,6 +67,7 @@ export default function AdminDashboard() {
       const res = await fetch('/admin-api', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, id, ...extra }) })
       const result = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(result.error || 'Please try again.')
+      if (action === 'removeMemory') setOlderMemories(old => old && { ...old, items: old.items.filter(m => m.id !== id) })
       setNotice('Done.'); await load()
     } catch (e) { setNotice((e as Error).message) } finally { setPending(null) }
   }
@@ -77,6 +82,21 @@ export default function AdminDashboard() {
     return <main className="flex min-h-screen items-center justify-center bg-[#f8f9f6] font-sans text-[#30362f]">
       {loadError ? <div role="alert" className="text-center"><p className="mb-3 text-[#9a3b28]">{loadError}</p><button onClick={load} className={`${small} bg-[#df705a] text-[#231d19]`}>Try again</button></div> : <p role="status">Loading…</p>}
     </main>
+  }
+
+  const newestIds = new Set(data.memories.map(m => m.id))
+  const allMemories = [...data.memories, ...(olderMemories?.items.filter(m => !newestIds.has(m.id)) ?? [])]
+  const moreMemories = olderMemories ? olderMemories.hasMore : !!data.memoriesHasMore
+  async function loadMoreMemories() {
+    const last = allMemories[allMemories.length - 1]
+    if (!last || loadingMemories) return
+    setLoadingMemories(true)
+    try {
+      const res = await fetch(`/admin-api?${new URLSearchParams({ memoriesBefore: `${last.createdAt}|${last.id}` })}`)
+      const page = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(page.error || 'Could not load more memories.')
+      setOlderMemories(old => ({ items: [...(old?.items ?? []), ...page.memories], hasMore: !!page.hasMore }))
+    } catch (e) { setNotice((e as Error).message) } finally { setLoadingMemories(false) }
   }
 
   const members = data.members.filter(m => filter === 'all' || m.status === filter)
@@ -165,12 +185,12 @@ export default function AdminDashboard() {
       </section>}
 
       {tab === 'Memories' && <section className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-        {data.memories.map(m => <article key={m.id} className="overflow-hidden rounded-2xl border border-[#e2e6d9] bg-white">
+        {allMemories.map(m => <article key={m.id} className="overflow-hidden rounded-2xl border border-[#e2e6d9] bg-white">
           <div className="flex h-44 items-center justify-center bg-[#eee8df] text-sm text-[#846c5c]">
             {m.url && m.mime.startsWith('image/')
               // eslint-disable-next-line @next/next/no-img-element
-              ? <img src={m.url} alt={m.description || 'Shared memory'} className="h-full w-full object-cover" />
-              : m.url ? <video src={m.url} controls className="h-full w-full object-cover" /> : 'No preview'}
+              ? <img src={m.url} alt={m.description || 'Shared memory'} loading="lazy" decoding="async" className="h-full w-full object-cover" />
+              : m.url ? <video src={m.url} controls preload="none" className="h-full w-full object-cover" /> : 'No preview'}
           </div>
           <div className="p-4">
             {m.description && <p className="text-sm">{m.description}</p>}
@@ -178,7 +198,8 @@ export default function AdminDashboard() {
             <button disabled={pending === m.id} onClick={() => run('removeMemory', m.id, {}, 'Delete this memory and its file?')} className={`${small} -ml-3 mt-1 text-[#9a3b28]`}>Delete</button>
           </div>
         </article>)}
-        {!data.memories.length && <p className="col-span-full rounded-2xl border border-dashed border-[#ccd4c1] bg-white p-10 text-center text-sm text-[#6d7665]">No memories shared yet.</p>}
+        {!allMemories.length && <p className="col-span-full rounded-2xl border border-dashed border-[#ccd4c1] bg-white p-10 text-center text-sm text-[#6d7665]">No memories shared yet.</p>}
+        {moreMemories && <div className="col-span-full flex justify-center"><button type="button" disabled={loadingMemories} onClick={loadMoreMemories} className={`${small} border border-[#e2e6d9] bg-white text-[#465c36]`}>{loadingMemories ? 'Loading…' : 'Load more memories'}</button></div>}
       </section>}
 
       {tab === 'Messages' && <section className="mt-6">

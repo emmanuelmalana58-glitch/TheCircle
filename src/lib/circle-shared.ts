@@ -4,6 +4,11 @@ import { DriveConfigError, DriveStorageError, driveHint } from './google-drive'
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+/** Paging cursor for memory lists: "<created_at>|<id>" of the last memory already shown (the id breaks ties between same-time uploads). */
+export const MEMORY_CURSOR = /^(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2}))\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+/** PostgREST filter for "strictly older than this cursor" in (created_at desc, id desc) order. The cursor must already be validated by MEMORY_CURSOR. */
+export const olderThanCursor = (cursor: RegExpExecArray) => `created_at.lt."${cursor[1]}",and(created_at.eq."${cursor[1]}",id.lt.${cursor[2]})`
+
 export const ALLOWED_MEDIA = /^(image\/(jpeg|png|gif|webp|avif|heic|heif)|video\/(mp4|webm|quicktime))$/
 /** Photos sent in the group chat. */
 export const ALLOWED_CHAT_IMAGE = /^image\/(jpeg|png|gif|webp|avif|heic|heif)$/

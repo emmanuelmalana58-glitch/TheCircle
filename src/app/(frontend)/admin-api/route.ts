@@ -1,21 +1,44 @@
 import { adminClient } from '@/lib/supabase/admin'
 import { removeMedia } from '@/lib/media-storage'
 import { getAdmin, type ProfileRow } from '@/lib/session'
-import { UUID, mediaUrl, sameOrigin, setupHint, toEvent } from '@/lib/circle-shared'
+import { MEMORY_CURSOR, UUID, mediaUrl, olderThanCursor, sameOrigin, setupHint, toEvent } from '@/lib/circle-shared'
 
 type Row = Record<string, any>
 const fail = (error: string, status = 400) => Response.json({ error }, { status })
 
-export async function GET() {
+/** The memories list is paged (newest first), so there is no cap on how many memories the admin can reach. */
+const MEMORY_PAGE = 60
+
+export async function GET(request: Request) {
   const admin = await getAdmin()
   if (!admin) return fail('Admin access required.', 403)
 
   const db = adminClient()
-  const [profiles, memories, messages, events] = await Promise.all([
+
+  // GET /admin-api?memoriesBefore=<cursor>: one older page of memories ("Load more" in the dashboard).
+  const before = new URL(request.url).searchParams.get('memoriesBefore')
+  if (before) {
+    const cursor = MEMORY_CURSOR.exec(before)
+    if (!cursor) return fail('Invalid page.')
+    const [page, people] = await Promise.all([
+      db.from('memories').select('*').or(olderThanCursor(cursor)).order('created_at', { ascending: false }).order('id', { ascending: false }).limit(MEMORY_PAGE + 1),
+      db.from('profiles').select('id,name').limit(500),
+    ])
+    if (page.error || people.error) {
+      console.error('[admin-api]', page.error ?? people.error)
+      return fail(setupHint(page.error ?? people.error) ?? 'Could not load admin data.', 500)
+    }
+    const authors = new Map((people.data as Row[]).map(p => [p.id, p.name as string]))
+    const rows = page.data as Row[]
+    return Response.json({ memories: rows.slice(0, MEMORY_PAGE).map(m => memoryItem(m, authors)), hasMore: rows.length > MEMORY_PAGE })
+  }
+
+  const [profiles, memories, messages, events, messageCount] = await Promise.all([
     db.from('profiles').select('*').order('created_at', { ascending: false }).limit(500),
-    db.from('memories').select('*').order('created_at', { ascending: false }).limit(200),
+    db.from('memories').select('*', { count: 'exact' }).order('created_at', { ascending: false }).order('id', { ascending: false }).limit(MEMORY_PAGE + 1),
     db.from('messages').select('*').order('created_at', { ascending: false }).limit(200),
     db.from('events').select('*').order('event_date', { ascending: false }).limit(300),
+    db.from('messages').select('id', { count: 'exact', head: true }),
   ])
   // Events are optional: if the events migration isn't applied yet, the rest of the dashboard still loads.
   if (events.error) console.error('[admin-api] events unavailable (apply supabase/migrations/20260104000000_events.sql):', events.error.message)
@@ -32,23 +55,26 @@ export async function GET() {
     stats: {
       members: rows.filter(p => p.status === 'approved').length,
       pending: rows.filter(p => p.status === 'pending').length,
-      memories: memories.data.length,
-      messages: messages.data.length,
+      memories: memories.count ?? memories.data.length, // the real total, not just the page that was loaded
+      messages: messageCount.count ?? messages.data.length,
       pendingEvents: eventRows.filter(e => e.status === 'pending').length,
     },
     members: rows.map(p => ({
       id: p.id, name: p.name, username: p.username, email: p.email, role: p.role, status: p.status,
       birthday: p.birthday, createdAt: p.created_at, avatarUrl: mediaUrl(p.avatar_path),
     })),
-    memories: (memories.data as Row[]).map(m => ({
-      id: m.id, description: m.description ?? '', date: m.date, author: names.get(m.author_id) ?? 'Unknown',
-      url: mediaUrl(m.file_path), mime: m.file_mime, createdAt: m.created_at,
-    })),
+    memories: (memories.data as Row[]).slice(0, MEMORY_PAGE).map(m => memoryItem(m, names)),
+    memoriesHasMore: (memories.data as Row[]).length > MEMORY_PAGE,
     messages: (messages.data as Row[]).map(m => ({ id: m.id, text: m.unsent_at ? '(unsent by author)' : m.kind === 'voice' ? '🎤 Voice message' : m.kind === 'poll' ? `📊 Poll: ${m.text}` : m.kind === 'image' ? `📷 Photo${m.text ? `: ${m.text}` : ''}` : m.text, author: names.get(m.author_id) ?? 'Unknown', createdAt: m.created_at })),
     eventsReady: !events.error,
     events: eventRows.map(e => ({ ...toEvent(e), author: names.get(e.author_id) ?? 'Unknown' })),
   })
 }
+
+const memoryItem = (m: Row, names: Map<string, string>) => ({
+  id: m.id, description: m.description ?? '', date: m.date, author: names.get(m.author_id) ?? 'Unknown',
+  url: mediaUrl(m.file_path), mime: m.file_mime, createdAt: m.created_at,
+})
 
 export async function POST(request: Request) {
   try {
