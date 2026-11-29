@@ -6,6 +6,9 @@ import { getMember, PROFILE_PUBLIC_COLUMNS, type ProfileRow } from '@/lib/sessio
 import { ALLOWED_CHAT_IMAGE, ALLOWED_MEDIA, EVENT_CATEGORIES, UUID, isValidDate, isValidTime, mediaUrl, safeExtension, sameOrigin, setupHint, toEvent, toPerson } from '@/lib/circle-shared'
 import { checkDriveUpload } from '@/lib/direct-upload'
 
+/** Memories have no size limit (Drive's own 5 TB applies); this only bounds the non-chunked path, which buffers the file in memory. */
+const INLINE_UPLOAD_MAX_BYTES = 25 * 1024 * 1024
+
 type Row = Record<string, any>
 const fail = (error: string, status = 400) => Response.json({ error }, { status })
 const USERNAME = /^[A-Za-z0-9_.-]{2,40}$/
@@ -171,7 +174,10 @@ export async function POST(request: Request) {
         mime = checked.mime
       } else {
         const file = form.get('file')
-        if (!(file instanceof File) || !file.size || !ALLOWED_MEDIA.test(file.type) || file.size > 30 * 1024 * 1024) return fail('Choose a photo or video (JPG, PNG, WebP, MP4, MOV, WebM) smaller than 30 MB.')
+        // No size limit on memories. This path only ever sees small files (the browser chunk-uploads anything over ~3.5 MB),
+        // so the cap below is just a guard against a client that skips the chunked path and would be buffered in memory.
+        if (!(file instanceof File) || !file.size || !ALLOWED_MEDIA.test(file.type)) return fail('Choose a photo or video (JPG, PNG, WebP, MP4, MOV, WebM).')
+        if (file.size > INLINE_UPLOAD_MAX_BYTES) return fail('That file is too large to send in one piece. Refresh the page and try again.')
         if (action === 'avatar' && !file.type.startsWith('image/')) return fail('Your profile picture must be an image.')
         mime = file.type
         path = await storeMedia({ data: Buffer.from(await file.arrayBuffer()), mimeType: file.type, ext: safeExtension(file.name, file.type), owner: me.id, kind: action === 'avatar' ? 'avatar' : 'memory' })

@@ -28,7 +28,7 @@ export async function POST(request: Request) {
     const allowed = kind === 'chat' ? ALLOWED_CHAT_IMAGE.test(mime) : kind === 'avatar' ? ALLOWED_MEDIA.test(mime) && mime.startsWith('image/') : ALLOWED_MEDIA.test(mime)
     if (!allowed) return fail(kind === 'memory' ? 'Choose a photo or video (JPG, PNG, WebP, MP4, MOV, WebM).' : 'Choose a photo (JPG, PNG, WebP, GIF or HEIC).')
     if (!Number.isInteger(size) || size <= 0) return fail('That file is empty.')
-    if (size > UPLOAD_MAX_BYTES[kind as UploadKind]) return fail(kind === 'chat' ? 'Photos can be up to 15 MB.' : 'Files can be up to 30 MB.')
+    if (size > UPLOAD_MAX_BYTES[kind as UploadKind]) return fail(kind === 'chat' ? 'Photos can be up to 15 MB.' : kind === 'avatar' ? 'Profile pictures can be up to 30 MB.' : 'That file is larger than Google Drive allows (5 TB).')
 
     const session = await startDriveUpload({ owner: me.id, kind: kind as UploadKind, name, mimeType: mime, ext: safeExtension(name, mime), size })
     return Response.json({ session, chunkSize: CHUNK_BYTES })

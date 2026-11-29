@@ -9,7 +9,6 @@ export const dynamic = 'force-dynamic'
  * Members-only media. Checks the session, then streams the file from Google Drive through this server
  * (Drive files are private to the service account, so the browser can't fetch them directly).
  * Supports HTTP Range so large videos start quickly and can be seeked.
- * Files uploaded before the move to Drive still live in Supabase Storage and are redirected to a signed URL.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
   const member = await getMember()

@@ -112,8 +112,3 @@ revoke all on public.polls, public.poll_options, public.poll_votes from anon, au
 -- ---------------------------------------------------------------- presence
 alter table public.profiles add column if not exists last_seen_at timestamptz;
 
--- ----------------------------------------------------------------- storage
--- Voice notes live in the same private bucket as photos and videos.
-update storage.buckets
-   set allowed_mime_types = array['image/*', 'video/*', 'audio/*']
- where id = 'media';

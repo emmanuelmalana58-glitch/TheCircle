@@ -11,12 +11,14 @@ import { removeMedia } from './media-storage'
 export type UploadKind = 'memory' | 'avatar' | 'chat'
 
 const MB = 1024 * 1024
-export const UPLOAD_MAX_BYTES: Record<UploadKind, number> = { memory: 30 * MB, avatar: 30 * MB, chat: 15 * MB }
+/** Google Drive's own per-file ceiling (5 TB). Memories (photos AND videos) have no app-level size limit; only Drive's applies. */
+export const DRIVE_MAX_FILE_BYTES = 5 * 1024 ** 4
+export const UPLOAD_MAX_BYTES: Record<UploadKind, number> = { memory: DRIVE_MAX_FILE_BYTES, avatar: 30 * MB, chat: 15 * MB }
 export const MAX_UPLOAD_BYTES = Math.max(...Object.values(UPLOAD_MAX_BYTES))
 export { CHUNK_BYTES, isDriveSession }
 
 const TOO_BIG: Record<UploadKind, string> = {
-  memory: 'Choose a photo or video smaller than 30 MB.',
+  memory: 'That file is larger than Google Drive allows (5 TB).',
   avatar: 'Choose a profile picture smaller than 30 MB.',
   chat: 'Choose a photo (JPG, PNG, WebP, GIF or HEIC) smaller than 15 MB.',
 }

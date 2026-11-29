@@ -8,13 +8,14 @@
     "build": "next build",
     "start": "next start",
     "drive-token": "node --env-file=.env.local scripts/google-drive-token.mjs",
+    "migrate-media": "node --env-file=.env.local scripts/migrate-media-to-drive.mjs",
     "create-admin": "node --env-file=.env.local scripts/create-admin.mjs",
     "db:start": "npx supabase start",
     "db:stop": "npx supabase stop",
     "db:reset": "npx supabase db reset"
   },
   "dependencies": {
-    "@googleapis/drive": "^8.16.0",
+    "@googleapis/drive": "^8.0.0",
     "@supabase/ssr": ">=0.5.2 <1",
     "@supabase/supabase-js": "^2.45.0",
     "html-react-parser": "^5.2.10",

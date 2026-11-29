@@ -1,4 +1,4 @@
--- Circle: schema for profiles, memories, messages, reactions + private media bucket.
+-- Circle: schema for profiles, memories, messages, reactions.
 --
 -- Security model: every table has RLS ENABLED with NO policies, and anon /
 -- authenticated roles have no grants. The browser can never read or write these
@@ -103,12 +103,4 @@ alter table public.reactions enable row level security;
 
 revoke all on public.profiles, public.memories, public.messages, public.reactions from anon, authenticated;
 
--- ----------------------------------------------------------------- storage
--- Private bucket. Files are only ever served through /circle-media, which checks
--- the session first and then redirects to a short-lived signed URL.
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('media', 'media', false, 31457280, array['image/*', 'video/*'])
-on conflict (id) do update
-  set public = false,
-      file_size_limit = excluded.file_size_limit,
-      allowed_mime_types = excluded.allowed_mime_types;
+-- Media files (photos, videos, voice notes) live in Google Drive, not Supabase Storage; no bucket is created.

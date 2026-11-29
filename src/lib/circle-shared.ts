@@ -98,6 +98,5 @@ export function setupHint(error: unknown): string | null {
     return 'The group chat needs a database update. Apply supabase/migrations/20260105000000_group_chat.sql (npm run db:reset locally, or run the file in the Supabase SQL Editor).'
   if (code === '42P01' || code === 'PGRST205' || /schema cache|does not exist|relation .* does not exist/i.test(message))
     return 'Some database tables are missing. Apply every file in supabase/migrations (npm run db:reset locally, or run them in order in the Supabase SQL Editor). Albums need 20260102000000_albums.sql and calendar events need 20260104000000_events.sql.'
-  if (/bucket not found/i.test(message)) return 'The legacy "media" Supabase bucket is missing (only needed for files uploaded before the Google Drive move).'
   return null
 }

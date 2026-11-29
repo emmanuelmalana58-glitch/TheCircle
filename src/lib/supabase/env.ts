@@ -11,4 +11,3 @@ export const supabaseAnonKey = () =>
 export const supabaseServiceKey = () =>
   required('SUPABASE_SERVICE_ROLE_KEY', process.env.SUPABASE_SERVICE_ROLE_KEY ?? process.env.SUPABASE_SECRET_KEY)
 
-export const MEDIA_BUCKET = 'media'

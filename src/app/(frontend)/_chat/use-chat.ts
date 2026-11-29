@@ -200,7 +200,7 @@ export function useChat(user: { id: string | number } | null, opts: { active: bo
   const discardPending = useCallback((clientId: string) => { retries.current.delete(clientId); commit(store.current.filter(m => m.clientId !== clientId || !m.pending)) }, [commit])
 
   const sendPhoto = useCallback(async ({ file, caption, width, height }: SendPhoto, replyTo?: string) => {
-    // Big photos go straight to Supabase Storage (Vercel functions reject request bodies over ~4.5 MB).
+    // Big photos are sent to Google Drive in chunks (Vercel functions reject request bodies over ~4.5 MB).
     const mediaPath = needsDirectUpload(file) ? await uploadDirect(file, 'chat') : undefined
     const json = await request({ method: 'POST', body: formOf({ action: 'send', kind: 'image', file: mediaPath ? undefined : file, mediaPath, text: caption, replyTo, clientId: crypto.randomUUID(), width: width ? String(width) : undefined, height: height ? String(height) : undefined }) })
     upsert(json.message)

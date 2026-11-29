@@ -1,18 +1,12 @@
 import 'server-only'
 import { Readable } from 'node:stream'
-import { adminClient } from './supabase/admin'
-import { MEDIA_BUCKET } from './supabase/env'
 import { DRIVE_ID, DriveStorageError, driveDelete, driveHint, driveOpen, driveStat, driveUpload, parseRange } from './google-drive'
 
 /**
- * One place for every route to store, serve and delete member media.
- *
- * New files go to Google Drive; the value saved in `file_path` / `avatar_path` / `media_path` is the Drive file ID.
- * Rows created before the move still hold a Supabase Storage path ("<userId>/<uuid>.jpg"). Those always contain a "/",
- * Drive IDs never do, so old files keep working (read + delete) with no data migration.
+ * One place for every route to store, serve and delete member media. Everything lives in Google Drive; the value saved in
+ * `file_path` / `avatar_path` / `media_path` is the Drive file ID. Supabase Storage is not used at all.
+ * (Rows from before the move still hold "<userId>/<uuid>.jpg" paths until `npm run migrate-media` has copied them to Drive.)
  */
-
-export const isLegacyPath = (ref: string) => ref.includes('/')
 
 const SAFE_SERVED_TYPE = /^(image|video|audio)\/[\w.+-]+$/
 
@@ -33,12 +27,9 @@ export async function storeMedia(input: { data: Buffer; mimeType: string; ext: s
 
 /** Deletes stored files (Drive or legacy). Never throws: returns how many failed so callers can log, since the DB row is already gone. */
 export async function removeMedia(refs: (string | null | undefined)[]): Promise<{ failed: number; error?: unknown }> {
-  const list = [...new Set(refs.filter((r): r is string => !!r))]
-  const legacy = list.filter(isLegacyPath)
-  const results = await Promise.allSettled([
-    ...list.filter(r => !isLegacyPath(r)).map(driveDelete),
-    ...(legacy.length ? [adminClient().storage.from(MEDIA_BUCKET).remove(legacy).then((r: { error: Error | null }) => { if (r.error) throw r.error })] : []),
-  ])
+  // Drive IDs only: an old Supabase-style path (contains "/") is skipped, since nothing is stored there any more.
+  const list = [...new Set(refs.filter((r): r is string => !!r && DRIVE_ID.test(r)))]
+  const results = await Promise.allSettled(list.map(driveDelete))
   const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
   failures.forEach(f => console.error('[media-storage] cleanup failed:', f.reason?.message ?? f.reason))
   return { failed: failures.length, error: failures[0]?.reason }
@@ -47,12 +38,6 @@ export async function removeMedia(refs: (string | null | undefined)[]): Promise<
 /** Streams a stored file to the browser, with Range support so <video> / <audio> can seek. Caller must have checked the session. */
 export async function serveMedia(ref: string, request: Request): Promise<Response> {
   const download = new URL(request.url).searchParams.has('download')
-
-  if (isLegacyPath(ref)) {
-    const { data, error } = await adminClient().storage.from(MEDIA_BUCKET).createSignedUrl(ref, 600, download ? { download: true } : undefined)
-    if (error || !data) return new Response('Not found', { status: 404 })
-    return new Response(null, { status: 302, headers: { Location: data.signedUrl, 'Cache-Control': 'private, max-age=300' } })
-  }
 
   if (!DRIVE_ID.test(ref)) return new Response('Not found', { status: 404 })
   const meta = await driveStat(ref)
