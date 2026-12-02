@@ -9,6 +9,21 @@ export const MEMORY_CURSOR = /^(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2}))\
 /** PostgREST filter for "strictly older than this cursor" in (created_at desc, id desc) order. The cursor must already be validated by MEMORY_CURSOR. */
 export const olderThanCursor = (cursor: RegExpExecArray) => `created_at.lt."${cursor[1]}",and(created_at.eq."${cursor[1]}",id.lt.${cursor[2]})`
 
+export const MEMORY_SORTS = ['added_desc', 'added_asc', 'taken_desc', 'taken_asc'] as const
+export type MemorySort = (typeof MEMORY_SORTS)[number]
+/**
+ * Paging cursor for a sorted memory list. "added" sorts use "<created_at>|<id>" (the same cursor as MEMORY_CURSOR); "taken" sorts
+ * (by the memory's own date) prefix the date: "<date>~<created_at>|<id>". created_at and id break ties, so no memory is skipped or repeated.
+ */
+export const SORTED_CURSOR = /^(?:(\d{4}-\d{2}-\d{2})~)?(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2}))\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+/** PostgREST filter for "strictly after this cursor" in the given sort order, or null if the cursor doesn't fit the sort. */
+export function afterSortedCursor(sort: MemorySort, c: RegExpExecArray): string | null {
+  const op = sort.endsWith('_asc') ? 'gt' : 'lt'
+  if (sort.startsWith('added')) return c[1] ? null : `created_at.${op}."${c[2]}",and(created_at.eq."${c[2]}",id.${op}.${c[3]})`
+  if (!c[1]) return null
+  return `date.${op}.${c[1]},and(date.eq.${c[1]},created_at.${op}."${c[2]}"),and(date.eq.${c[1]},created_at.eq."${c[2]}",id.${op}.${c[3]})`
+}
+
 export const ALLOWED_MEDIA = /^(image\/(jpeg|png|gif|webp|avif|heic|heif)|video\/(mp4|webm|quicktime))$/
 /** Photos sent in the group chat. */
 export const ALLOWED_CHAT_IMAGE = /^image\/(jpeg|png|gif|webp|avif|heic|heif)$/

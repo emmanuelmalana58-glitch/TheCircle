@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type R
 import Image from 'next/image'
 import type { Media, Memory, Person, RecordID } from './circle-types'
 
-export type IconName = 'home' | 'photo' | 'chat' | 'calendar' | 'users' | 'settings' | 'plus' | 'search' | 'bell' | 'arrow' | 'heart' | 'download' | 'close' | 'lock' | 'send' | 'chevron' | 'grid' | 'menu' | 'album' | 'trash' | 'edit' | 'back' | 'reply' | 'mic' | 'stop' | 'play' | 'pause' | 'smile' | 'pin' | 'more' | 'poll' | 'check' | 'at' | 'copy' | 'down'
+export type IconName = 'home' | 'photo' | 'chat' | 'calendar' | 'users' | 'settings' | 'plus' | 'search' | 'bell' | 'arrow' | 'heart' | 'download' | 'close' | 'lock' | 'send' | 'chevron' | 'grid' | 'menu' | 'album' | 'trash' | 'edit' | 'back' | 'reply' | 'mic' | 'stop' | 'play' | 'pause' | 'smile' | 'pin' | 'more' | 'poll' | 'check' | 'at' | 'copy' | 'down' | 'viewSmall' | 'viewMedium' | 'viewLarge' | 'sort'
 export function Icon({ name, className = '' }: { name: IconName; className?: string }) {
   const paths: Record<IconName, ReactNode> = {
     home: <><path d="m3 10 9-7 9 7v10H3Z" /><path d="M9 20v-7h6v7" /></>,
@@ -33,14 +33,18 @@ export function Icon({ name, className = '' }: { name: IconName; className?: str
     more: <><circle cx="5" cy="12" r="1.2" /><circle cx="12" cy="12" r="1.2" /><circle cx="19" cy="12" r="1.2" /></>,
     poll: <path d="M4 20V10m6 10V4m6 16v-7m4 7H2" />,
     at: <><circle cx="12" cy="12" r="4" /><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" /></>,
+    viewSmall: <><rect x="3" y="3" width="4.5" height="4.5" /><rect x="9.75" y="3" width="4.5" height="4.5" /><rect x="16.5" y="3" width="4.5" height="4.5" /><rect x="3" y="9.75" width="4.5" height="4.5" /><rect x="9.75" y="9.75" width="4.5" height="4.5" /><rect x="16.5" y="9.75" width="4.5" height="4.5" /><rect x="3" y="16.5" width="4.5" height="4.5" /><rect x="9.75" y="16.5" width="4.5" height="4.5" /><rect x="16.5" y="16.5" width="4.5" height="4.5" /></>,
+    viewMedium: <><rect x="3" y="3" width="8" height="8" rx="1" /><rect x="13" y="3" width="8" height="8" rx="1" /><rect x="3" y="13" width="8" height="8" rx="1" /><rect x="13" y="13" width="8" height="8" rx="1" /></>,
+    viewLarge: <><rect x="3" y="3" width="18" height="11" rx="2" /><path d="M3 18h18M3 21h11" /></>,
+    sort: <path d="M7 4v16m0 0-3-3m3 3 3-3M17 20V4m0 0-3 3m3-3 3 3" />,
     copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></>,
   }
   return <svg aria-hidden="true" className={`h-5 w-5 shrink-0 ${className}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>
 }
 /** Lazy by default: a long feed must not download every photo at once. Pass `eager` for the one image at the top of the page. */
-export function Photo({ media, className = '', eager = false }: { media?: Media; className?: string; eager?: boolean }) {
+export function Photo({ media, className = '', eager = false, sizes = '(max-width: 800px) 90vw, 40vw' }: { media?: Media; className?: string; eager?: boolean; sizes?: string }) {
   const [failed, setFailed] = useState(false)
-  return <div className={`relative overflow-hidden bg-[#eee8df] ${className}`}>{media?.url && !failed ? <Image src={media.url} alt={media.alt || 'A shared memory'} fill loading={eager ? 'eager' : 'lazy'} sizes="(max-width: 800px) 90vw, 40vw" className="object-cover" onError={() => setFailed(true)} /> : <div className="flex h-full items-center justify-center text-[#846c5c]"><Icon name="photo" className="h-9 w-9" /></div>}</div>
+  return <div className={`relative overflow-hidden bg-[#eee8df] ${className}`}>{media?.url && !failed ? <Image src={media.url} alt={media.alt || 'A shared memory'} fill loading={eager ? 'eager' : 'lazy'} sizes={sizes} className="object-cover" onError={() => setFailed(true)} /> : <div className="flex h-full items-center justify-center text-[#846c5c]"><Icon name="photo" className="h-9 w-9" /></div>}</div>
 }
 export function Avatar({ person, small = false, tiny = false }: { person?: Person | null; small?: boolean; tiny?: boolean }) {
   return <div className={`flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#f4ddd0] font-semibold text-[#805240] ${tiny ? 'h-6 w-6 text-[10px]' : small ? 'h-8 w-8 text-xs' : 'h-10 w-10 text-sm'}`}>{person?.avatar?.url ? <Photo media={person.avatar} className="h-full w-full" /> : (person?.name || 'Your circle').split(' ').map(n => n[0]).slice(0, 2).join('')}</div>

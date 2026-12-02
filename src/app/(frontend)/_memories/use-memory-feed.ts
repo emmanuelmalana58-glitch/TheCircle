@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Memory } from '../circle-types'
 
 /**
- * A growing, newest-first list of memories (the whole feed, one album, or the album picker). It loads one page at a time from
+ * A growing list (newest added first unless a `sort` is given) of memories (the whole feed, one album, or the album picker). It loads one page at a time from
  * /circle-api and keeps every page you've scrolled through, so the feed has no upper limit and nothing is ever dropped.
  * While enabled it re-fetches only the newest page every few seconds and merges it in (like the group chat does), so new
  * uploads show up and deletions disappear without throwing away the older pages already on screen.
@@ -30,13 +30,16 @@ export type MemoryFeed = {
 }
 
 const POLL_MS = 7000
+export type MemorySort = 'added_desc' | 'added_asc' | 'taken_desc' | 'taken_asc'
 const INITIAL: State = { items: [], hasMore: false, total: null, loaded: false }
 
 /** Sortable key. Postgres trims trailing zeros of the fraction (".12345"), so it is padded to 6 digits before comparing as text. */
-const keyOf = (m: Memory) => `${(m.createdAt ?? '').replace(/(\.\d+)?(Z|[+-]\d{2}:\d{2})$/, (_all, frac: string | undefined, zone: string) => `${`${frac ?? '.'}000000`.slice(0, 7)}${zone}`)}|${m.id}`
-const cursorOf = (m: Memory) => `${m.createdAt}|${m.id}`
+const created = (m: Memory) => `${(m.createdAt ?? '').replace(/(\.\d+)?(Z|[+-]\d{2}:\d{2})$/, (_all, frac: string | undefined, zone: string) => `${`${frac ?? '.'}000000`.slice(0, 7)}${zone}`)}|${m.id}`
+/** Position key: compares as text in the direction the sort runs ("taken" sorts lead with the memory's own date). */
+const keyOf = (m: Memory, sort: MemorySort) => (sort.startsWith('taken') ? `${m.date}~${created(m)}` : created(m))
+const cursorOf = (m: Memory, sort: MemorySort) => `${sort.startsWith('taken') ? `${m.date}~` : ''}${m.createdAt}|${m.id}`
 
-export function useMemoryFeed({ enabled, type, q = '', album }: { enabled: boolean; type?: 'photo' | 'video'; q?: string; album?: string | null }): MemoryFeed {
+export function useMemoryFeed({ enabled, type, q = '', album, author, sort = 'added_desc' }: { enabled: boolean; type?: 'photo' | 'video'; q?: string; album?: string | null; author?: string | null; sort?: MemorySort }): MemoryFeed {
   const [state, setState] = useState<State>(INITIAL)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState(false)
@@ -51,8 +54,10 @@ export function useMemoryFeed({ enabled, type, q = '', album }: { enabled: boole
     if (type) params.set('type', type)
     if (q) params.set('q', q)
     if (album) params.set('album', album)
+    if (author) params.set('author', author)
+    if (sort !== 'added_desc') params.set('sort', sort)
     return `/circle-api?${params}`
-  }, [type, q, album])
+  }, [type, q, album, author, sort])
   const key = url()
 
   const refresh = useCallback(async () => {
@@ -67,13 +72,14 @@ export function useMemoryFeed({ enabled, type, q = '', album }: { enabled: boole
       setState(prev => {
         // The newest page replaces the top of the list; older pages you already scrolled through are kept underneath it.
         const last = page.memories[page.memories.length - 1]
-        const older = page.hasMore && last ? prev.items.filter(m => keyOf(m) < keyOf(last)) : []
+        const asc = sort.endsWith('_asc')
+        const older = page.hasMore && last ? prev.items.filter(m => (asc ? keyOf(m, sort) > keyOf(last, sort) : keyOf(m, sort) < keyOf(last, sort))) : []
         return { items: [...page.memories, ...older], hasMore: older.length ? prev.hasMore : page.hasMore, total: page.total ?? prev.total, loaded: true }
       })
     } catch {
       if (gen === generation.current) setError(true)
     }
-  }, [enabled, key])
+  }, [enabled, key, sort])
 
   const loadMore = useCallback(async () => {
     const current = stateRef.current
@@ -82,7 +88,7 @@ export function useMemoryFeed({ enabled, type, q = '', album }: { enabled: boole
     loadingMoreRef.current = true
     setLoadingMore(true)
     try {
-      const res = await fetch(url({ before: cursorOf(current.items[current.items.length - 1]) }))
+      const res = await fetch(url({ before: cursorOf(current.items[current.items.length - 1], sort) }))
       if (!res.ok) throw new Error('load failed')
       const page: Page = await res.json()
       if (gen !== generation.current) return
@@ -97,7 +103,7 @@ export function useMemoryFeed({ enabled, type, q = '', album }: { enabled: boole
       loadingMoreRef.current = false
       setLoadingMore(false)
     }
-  }, [enabled, url])
+  }, [enabled, url, sort])
 
   const refreshOne = useCallback(async (id: string) => {
     if (!stateRef.current.items.some(m => String(m.id) === id)) return

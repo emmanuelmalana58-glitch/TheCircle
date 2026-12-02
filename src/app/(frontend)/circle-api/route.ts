@@ -3,7 +3,8 @@ import { adminClient } from '@/lib/supabase/admin'
 import { supabaseAnonKey, supabaseUrl } from '@/lib/supabase/env'
 import { removeMedia, storeMedia } from '@/lib/media-storage'
 import { getMember, PROFILE_PUBLIC_COLUMNS, type ProfileRow } from '@/lib/session'
-import { ALLOWED_CHAT_IMAGE, ALLOWED_MEDIA, EVENT_CATEGORIES, MEMORY_CURSOR, UUID, isValidDate, isValidTime, mediaUrl, olderThanCursor, safeExtension, sameOrigin, setupHint, toEvent, toPerson } from '@/lib/circle-shared'
+import type { MemorySort } from '@/lib/circle-shared'
+import { ALLOWED_CHAT_IMAGE, ALLOWED_MEDIA, EVENT_CATEGORIES, MEMORY_SORTS, SORTED_CURSOR, UUID, isValidDate, isValidTime, afterSortedCursor, mediaUrl, safeExtension, sameOrigin, setupHint, toEvent, toPerson } from '@/lib/circle-shared'
 import { checkDriveUpload } from '@/lib/direct-upload'
 
 /** Memories have no size limit (Drive's own 5 TB applies); this only bounds the non-chunked path, which buffers the file in memory. */
@@ -38,8 +39,10 @@ const loadFailed = (error: unknown) => {
 }
 
 /**
- * GET /circle-api?memories=1[&before=<cursor>][&type=photo|video][&q=<text>][&album=<id>][&ids=<id,id>]
- *   One page of memories, newest first: { memories, hasMore, nextCursor, total? }. `total` is only sent with the first page.
+ * GET /circle-api?memories=1[&before=<cursor>][&sort=added_desc|added_asc|taken_desc|taken_asc][&type=photo|video][&q=<text>][&album=<id>][&author=<memberId>][&ids=<id,id>]
+ *   One page of memories (newest added first unless `sort` says otherwise): { memories, hasMore, nextCursor, total? }. `total` is only sent with the first page.
+ * GET /circle-api?uploaders=1
+ *   How many memories each member has shared: { uploaders: [{ id, count }] } (members with none are left out). Used by the "By Uploader" tab.
  * GET /circle-api?albumIds=<albumId>
  *   Just the ids of every memory in an album: { ids }.
  */
@@ -54,27 +57,46 @@ async function memoriesPage(params: URLSearchParams) {
     return Response.json({ ids: links.data!.map(r => r.memory_id as string) })
   }
 
+  if (params.has('uploaders')) {
+    // One cheap head-count per approved member (a private circle is small), so no memory rows are loaded just to be counted.
+    const members = await db.from('profiles').select('id').eq('status', 'approved').limit(200)
+    if (members.error) return loadFailed(members.error)
+    const counts = await Promise.all((members.data as Row[]).map(async m => {
+      const { count, error } = await db.from('memories').select('id', { count: 'exact', head: true }).eq('author_id', m.id as string)
+      return { id: m.id as string, count: error ? 0 : count ?? 0 }
+    }))
+    return Response.json({ uploaders: counts.filter(c => c.count > 0).sort((a, b) => b.count - a.count) })
+  }
+
   const album = params.get('album') ?? ''
   if (album && !UUID.test(album)) return fail('Invalid album.')
+  const author = params.get('author') ?? ''
+  if (author && !UUID.test(author)) return fail('Invalid member.')
   const type = params.get('type')
   const q = (params.get('q') ?? '').trim().slice(0, 100)
   const before = params.get('before')
-  const cursor = before ? MEMORY_CURSOR.exec(before) : null
-  if (before && !cursor) return fail('Invalid page.')
+  const sortParam = params.get('sort') ?? 'added_desc'
+  if (!(MEMORY_SORTS as readonly string[]).includes(sortParam)) return fail('Invalid sort.')
+  const sort = sortParam as MemorySort
+  const asc = sort.endsWith('_asc')
+  const cursor = before ? SORTED_CURSOR.exec(before) : null
+  const cursorFilter = cursor ? afterSortedCursor(sort, cursor) : null
+  if (before && !cursorFilter) return fail('Invalid page.')
   const ids = params.get('ids')?.split(',').filter(Boolean) ?? null
   if (ids && (ids.length > MEMORY_PAGE || ids.some(id => !UUID.test(id)))) return fail('Invalid selection.')
 
   let query: any = db.from('memories')
     .select(album ? '*, album_memories!inner(album_id)' : '*', before || ids ? {} : { count: 'exact' })
-    .order('created_at', { ascending: false })
-    .order('id', { ascending: false })
+  if (sort.startsWith('taken')) query = query.order('date', { ascending: asc })
+  query = query.order('created_at', { ascending: asc }).order('id', { ascending: asc })
   if (ids) query = query.in('id', ids)
   else query = query.limit(MEMORY_PAGE + 1) // one extra row tells us whether there is another page
   if (album) query = query.eq('album_memories.album_id', album)
+  if (author) query = query.eq('author_id', author)
   if (type === 'video') query = query.like('file_mime', 'video/%')
   else if (type === 'photo') query = query.not('file_mime', 'like', 'video/%')
   if (q) query = query.ilike('description', `%${q.replace(/[\\%_]/g, '\\$&')}%`)
-  if (cursor) query = query.or(olderThanCursor(cursor))
+  if (cursorFilter) query = query.or(cursorFilter)
 
   const [found, profiles] = await Promise.all([
     query,
@@ -98,7 +120,7 @@ async function memoriesPage(params: URLSearchParams) {
   return Response.json({
     memories: shown.map(m => toMemory(m, people, hearts)),
     hasMore: !ids && rows.length > MEMORY_PAGE,
-    nextCursor: last ? `${last.created_at}|${last.id}` : null,
+    nextCursor: last ? `${sort.startsWith('taken') ? `${last.date}~` : ''}${last.created_at}|${last.id}` : null,
     ...(before || ids ? {} : { total: found.count ?? shown.length }),
   })
 }
@@ -116,10 +138,10 @@ const toMemory = (m: Row, people: Map<string, ReturnType<typeof toPerson>>, hear
 export async function GET(request: Request) {
   const me = await getMember()
   const params = new URL(request.url).searchParams
-  const wantsMemories = params.has('memories') || params.has('albumIds')
+  const wantsMemories = params.has('memories') || params.has('albumIds') || params.has('uploaders')
   if (!me) {
     return Response.json(wantsMemories
-      ? { memories: [], ids: [], hasMore: false, nextCursor: null, total: 0 }
+      ? { memories: [], ids: [], uploaders: [], hasMore: false, nextCursor: null, total: 0 }
       : { user: null, members: [], albums: [], albumsReady: false, events: [], eventsReady: false })
   }
   if (wantsMemories) return memoriesPage(params)
@@ -152,6 +174,27 @@ export async function GET(request: Request) {
       .limit(Math.min(ROW_CHUNK, Math.max(20, albumRows.length * 5)))
     if (recent.error) console.error('[circle-api] album covers unavailable:', recent.error.message)
     else (recent.data as Row[]).forEach(r => { if (!covers.has(r.album_id)) covers.set(r.album_id, r.memories) })
+
+    // The shared query above only looks at the newest links overall, so an album whose photos were added earlier than another
+    // album's burst of uploads gets no cover, and a videos-only album never does. Look those albums up one by one: newest photo
+    // first, then (if it holds no photo) its newest video, which the page shows as a first-frame thumbnail.
+    const missing = albumRows.filter(a => !covers.has(a.id))
+    await Promise.all(missing.map(async a => {
+      const newest = (videosToo: boolean) => {
+        const q = db.from('album_memories')
+          .select('memories!inner(id, description, file_path, file_mime)')
+          .eq('album_id', a.id)
+        return (videosToo ? q : q.not('memories.file_mime', 'like', 'video/%'))
+          .order('added_at', { ascending: false })
+          .limit(1)
+      }
+      for (const videosToo of [false, true]) {
+        const found = await newest(videosToo)
+        if (found.error) { console.error('[circle-api] album cover lookup failed:', found.error.message); return }
+        const memory = (found.data as Row[] | null)?.[0]?.memories
+        if (memory) { covers.set(a.id, memory); return }
+      }
+    }))
   }
 
   const people = new Map((profiles.data as ProfileRow[]).map(p => [p.id, toPerson(p)]))
@@ -319,6 +362,22 @@ export async function POST(request: Request) {
       const cleanup = await removeMedia([memory.file_path as string])
       if (cleanup.failed) console.error('[circle-api] memory deleted but the file could not be removed from storage:', memory.file_path)
       extra = { message: 'Deleted from the circle.' }
+    } else if (action === 'delete_memories') {
+      // Bulk delete from multi-select. Only the person who shared a memory can delete it, so ids that belong to someone else
+      // (or are already gone) are skipped and reported back instead of failing the whole request.
+      const raw = [...new Set(form.getAll('memory').map(v => String(v)))]
+      if (!raw.length || raw.length > 100 || raw.some(id => !UUID.test(id))) return fail('Invalid selection.')
+      const { data: rows, error } = await db.from('memories').select('id,author_id,file_path').in('id', raw)
+      if (error) throw error
+      const mine = (rows as Row[]).filter(r => r.author_id === me.id)
+      if (mine.length) {
+        const removed = await db.from('memories').delete().in('id', mine.map(r => r.id as string)).eq('author_id', me.id)
+        if (removed.error) throw removed.error
+        const cleanup = await removeMedia(mine.map(r => r.file_path as string))
+        if (cleanup.failed) console.error('[circle-api] memories deleted but some files could not be removed from storage')
+      }
+      const skipped = raw.length - mine.length
+      extra = { deleted: mine.map(r => r.id as string), skipped, message: `Deleted ${mine.length} ${mine.length === 1 ? 'memory' : 'memories'}${skipped ? `. ${skipped} couldn’t be deleted (only the person who shared a memory can delete it).` : '.'}` }
     } else if (action === 'create_album') {
       const title = text('title', 80)
       if (!title) return fail('Give your album a name.')

@@ -8,8 +8,9 @@ import { useChat } from './_chat/use-chat'
 import { needsDirectUpload, uploadDirect } from '@/lib/upload-client'
 import { GroupChat } from './_chat/group-chat'
 import { ChatPreview } from './_chat/chat-preview'
-import { useMemoryFeed, type MemoryFeed } from './_memories/use-memory-feed'
+import { useMemoryFeed, type MemoryFeed, type MemorySort } from './_memories/use-memory-feed'
 import { LoadMore } from './_memories/load-more'
+import { GalleryToolbar, MemoryTabs, NewAlbumButton, SelectionBar, SORTS, useStoredChoice, type ViewSize } from './_memories/gallery-controls'
 
 type Album = { id: string; title: string; description?: string; createdAt: string; authorId?: string; author?: Person; memoryCount: number; cover?: Media }
 type Data = { user: Person | null; welcome: Media[]; members: Person[]; albums: Album[]; albumsReady?: boolean; events: CircleEvent[]; eventsReady?: boolean }
@@ -55,11 +56,18 @@ function birthdayItem(person: Person, date: string): CalItem {
 }
 const compareItems = (a: CalItem, b: CalItem) => a.date.localeCompare(b.date) || (a.time ?? '').localeCompare(b.time ?? '') || a.title.localeCompare(b.title)
 
+/** Grid classes per gallery icon size. Module scope so it's initialized before any render calls Grid(). */
+const GRID: Record<ViewSize, string> = {
+  small: 'grid grid-cols-4 gap-1.5 sm:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-9',
+  medium: 'grid grid-cols-2 gap-3 sm:grid-cols-3',
+  large: 'grid gap-5 sm:grid-cols-2',
+}
+
 export default function Circle() {
   const [data, setData] = useState<Data>(empty)
   const [view, setView] = useState(viewFromHash)
   const [chatJumpId, setChatJumpId] = useState<string | null>(null)
-  const [tab, setTab] = useState('All memories')
+  const [tab, setTab] = useState('All')
   const [query, setQuery] = useState('')
   const [modal, setModal] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
@@ -77,8 +85,17 @@ export default function Circle() {
   // The viewer remembers which list it was opened from (a tab's results or one album), so ‹ › stay inside that list.
   const [lightbox, setLightbox] = useState<{ source: 'feed' | 'album'; id: string } | null>(null)
   const [deleting, setDeleting] = useState(false)
+  // Gallery: icon size and sort order are remembered in this browser; the selection lives only while you are on the same list.
+  const [size, setSize] = useStoredChoice<ViewSize>('circle:view-size', 'large', ['small', 'medium', 'large'])
+  const [sort, setSort] = useStoredChoice<MemorySort>('circle:sort', 'added_desc', SORTS.map(s => s.value))
+  const [selecting, setSelecting] = useState(false)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const lastPicked = useRef<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [openAlbumId, setOpenAlbumId] = useState<string | null>(null)
+  const [openUploaderId, setOpenUploaderId] = useState<string | null>(null)
+  const [uploaderCounts, setUploaderCounts] = useState<Record<string, number> | null>(null)
   const [albumTitle, setAlbumTitle] = useState('')
   const [albumDesc, setAlbumDesc] = useState('')
   const [picked, setPicked] = useState<string[]>([])
@@ -96,11 +113,27 @@ export default function Circle() {
   useEffect(() => { void loadShell(); const timer = setInterval(loadShell, 7000); return () => clearInterval(timer) }, [loadShell])
   // ---- Memory lists (unlimited, loaded one page at a time)
   const showAlbums = view === 'Memories' && tab === 'Albums'
+  const showUploaders = view === 'Memories' && tab === 'By Uploader'
+  // On "By Uploader" the member cards come first; the memory list only loads once a member is opened (and is filtered by the server).
+  const uploaderList = showUploaders && !openUploaderId
   const [search, setSearch] = useState('')
   useEffect(() => { const timer = setTimeout(() => setSearch(query.trim()), 300); return () => clearTimeout(timer) }, [query])
-  const feed = useMemoryFeed({ enabled: !!data.user && (view === 'Home' || view === 'Memories') && !showAlbums, type: tab === 'Videos' ? 'video' : tab === 'Photos' ? 'photo' : undefined, q: search })
-  const albumFeed = useMemoryFeed({ enabled: !!data.user && showAlbums && !!openAlbumId, album: openAlbumId })
+  const feed = useMemoryFeed({ enabled: !!data.user && (view === 'Home' || view === 'Memories') && !showAlbums && !uploaderList, author: showUploaders ? openUploaderId : null, type: tab === 'Videos' ? 'video' : tab === 'Photos' ? 'photo' : undefined, q: search, sort })
+  const albumFeed = useMemoryFeed({ enabled: !!data.user && showAlbums && !!openAlbumId, album: openAlbumId, sort })
   const pickFeed = useMemoryFeed({ enabled: !!data.user && (modal === 'album' || modal === 'album-add') })
+  // The list being shown in the grid, and which of its memories are selected (ids that left the list are ignored).
+  const gridFeed = showAlbums && openAlbumId ? albumFeed : feed
+  const selectedItems = gridFeed.items.filter(m => selected.has(String(m.id)))
+  useEffect(() => { setSelected(new Set()); setSelecting(false); lastPicked.current = null }, [view, tab, search, sort, openAlbumId, openUploaderId])
+  // Per-member memory counts for the "By Uploader" cards (counted by the server, so they cover every memory, not just the loaded ones).
+  useEffect(() => {
+    if (!data.user || !uploaderList) return
+    let cancelled = false
+    const load = () => fetch('/circle-api?uploaders=1').then(res => (res.ok ? res.json() : null)).then(json => { if (!cancelled && json?.uploaders) setUploaderCounts(Object.fromEntries((json.uploaders as { id: string; count: number }[]).map(u => [u.id, u.count]))) }).catch(() => {})
+    void load()
+    const timer = setInterval(() => { if (document.visibilityState !== 'hidden') void load() }, 7000)
+    return () => { cancelled = true; clearInterval(timer) }
+  }, [data.user, uploaderList])
   useEffect(() => { feedsRefresh.current = async () => { await Promise.all([feed.refresh(), albumFeed.refresh(), pickFeed.refresh()]) } })
   // Which memories an album already holds (ids only), so the "add to album" picker can leave them out however many there are.
   const [inAlbum, setInAlbum] = useState<Set<string>>(new Set())
@@ -126,7 +159,7 @@ export default function Circle() {
     if (window.location.hash !== want) window.history.pushState(null, '', `${window.location.pathname}${window.location.search}${want}`)
   }, [view])
   useEffect(() => {
-    const onPop = () => { setView(viewFromHash()); setOpenAlbumId(null); setMenuOpen(false) }
+    const onPop = () => { setView(viewFromHash()); setOpenAlbumId(null); setOpenUploaderId(null); setMenuOpen(false) }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
@@ -154,7 +187,7 @@ export default function Circle() {
     document.addEventListener('keydown', key); wide.addEventListener('change', onWide)
     return () => { document.body.style.overflow = overflow; document.removeEventListener('keydown', key); wide.removeEventListener('change', onWide); opener?.focus() }
   }, [menuOpen])
-  function goTo(name: string) { setView(name); setMenuOpen(false); setOpenAlbumId(null); if (name !== 'Memories' && tab === 'Albums') setTab('All memories') }
+  function goTo(name: string) { setView(name); setMenuOpen(false); setOpenAlbumId(null); setOpenUploaderId(null); if (name !== 'Memories' && (tab === 'Albums' || tab === 'By Uploader')) setTab('All') }
   async function signOut() { const out = new FormData(); out.set('action', 'logout'); await fetch('/auth-api', { method: 'POST', body: out }); window.location.assign('/login') }
   async function albumRequest(kind: string, fields: Record<string, string>, ids: string[] = []) {
     const send = (k: string, f: Record<string, string>, part: string[]) => {
@@ -206,6 +239,54 @@ export default function Circle() {
     if (!window.confirm(`Delete the album “${album.title}”? The memories inside stay in your circle.`)) return
     try { const result = await albumRequest('album_delete', { album: album.id }); setNotice(result.message || 'Album deleted.'); setOpenAlbumId(null); await refresh() }
     catch (e) { setNotice((e as Error).message) }
+  }
+  function pickMemory(id: string, range = false) {
+    setSelecting(true)
+    const ids = gridFeed.items.map(m => String(m.id))
+    const from = lastPicked.current ? ids.indexOf(lastPicked.current) : -1
+    setSelected(old => {
+      const next = new Set(old)
+      if (range && from >= 0) { const to = ids.indexOf(id); ids.slice(Math.min(from, to), Math.max(from, to) + 1).forEach(x => next.add(x)) }
+      else if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+    lastPicked.current = id
+  }
+  const exitSelecting = () => { setSelecting(false); setSelected(new Set()); lastPicked.current = null }
+  /** Starts one download per file (browsers don't allow a folder), a moment apart so they aren't blocked as a burst. */
+  async function downloadSelected() {
+    const picks = selectedItems.filter(m => m.file?.url)
+    if (!picks.length) return
+    if (picks.length > 1 && !window.confirm(`Download ${picks.length} files? Your browser may ask you to allow multiple downloads.`)) return
+    setBulkBusy(true)
+    for (const m of picks) {
+      const a = document.createElement('a'); a.href = `${m.file!.url}?download=1`; a.download = ''; a.style.display = 'none'
+      document.body.appendChild(a); a.click(); a.remove()
+      await new Promise(resolve => setTimeout(resolve, 600))
+    }
+    setBulkBusy(false); setNotice(`Started ${picks.length} ${picks.length === 1 ? 'download' : 'downloads'}.`)
+  }
+  async function deleteSelected() {
+    const mine = selectedItems.filter(ownsMemory)
+    if (!mine.length) return
+    const others = selectedItems.length - mine.length
+    if (!window.confirm(`Delete ${mine.length} ${mine.length === 1 ? 'memory' : 'memories'} from the circle? ${mine.length === 1 ? 'It' : 'They'} will also be removed from any albums, and this can’t be undone.${others ? ` The ${others} you didn’t share will be left alone.` : ''}`)) return
+    setBulkBusy(true)
+    let deleted = 0
+    try {
+      for (let i = 0; i < mine.length; i += 100) {
+        const form = new FormData(); form.set('action', 'delete_memories')
+        mine.slice(i, i + 100).forEach(m => form.append('memory', String(m.id)))
+        const result = await mutate(form)
+        const gone: string[] = result.deleted ?? []
+        deleted += gone.length
+        gone.forEach(id => { feed.remove(id); albumFeed.remove(id); pickFeed.remove(id) })
+        setSelected(old => { const next = new Set(old); gone.forEach(id => next.delete(id)); return next })
+      }
+      setNotice(`Deleted ${deleted} ${deleted === 1 ? 'memory' : 'memories'}.`)
+      if (deleted === mine.length) exitSelecting()
+    } catch (e) { setNotice(`${deleted ? `Deleted ${deleted}, then stopped: ` : ''}${(e as Error).message}`) } finally { setBulkBusy(false); await refresh() }
   }
   const ownsMemory = (memory: Memory) => !!data.user && !!memory.author && String(memory.author.id) === String(data.user.id)
   async function deleteMemory(memory: Memory) {
@@ -362,9 +443,9 @@ export default function Circle() {
               <span className="absolute bottom-5 right-5 hidden rounded-full bg-[#23382d]/75 px-3 py-1.5 text-xs text-white md:block">A place for all of us</span>
             </div>}
             {(view === 'Home' || view === 'Memories') && <>
-              <div className="mb-5 flex items-center justify-between"><h2 className="font-heading text-xl font-bold tracking-tight">Fresh from the circle <span className="ml-1 text-sm font-normal text-[#747c6d]">{feed.total ? feed.total : ''}</span></h2><button className="flex min-h-11 items-center gap-1 text-sm text-[#65715c]" onClick={() => { setTab(tab === 'Photos' ? 'All memories' : 'Photos') }}><Icon name="grid" className="h-4 w-4" /><span className="hidden sm:inline">Gallery view</span></button></div>
-              <div role="tablist" aria-label="Memory type" className="mb-5 flex flex-wrap items-center gap-2">{(view === 'Memories' ? ['All memories', 'Photos', 'Videos', 'Albums'] : ['All memories', 'Photos', 'Videos']).map(t => <button key={t} role="tab" aria-selected={tab === t} onClick={() => { setTab(t); setOpenAlbumId(null) }} className={`min-h-11 rounded-full px-4 text-sm ${tab === t ? 'bg-[#e8eddf] font-semibold text-[#465c36]' : 'text-[#70776a] hover:bg-[#edf0e7]'}`}>{t}</button>)}{view === 'Memories' ? <button type="button" onClick={openCreateAlbum} className="ml-auto inline-flex min-h-11 items-center gap-2 rounded-full border border-[#e4e7de] bg-white px-4 text-sm font-semibold text-[#a54432] hover:bg-[#f9e6df]"><Icon name="plus" className="h-4 w-4" />New album</button> : <span className="ml-auto text-xs text-[#6a7363]">Newest first ↓</span>}</div>
-              {showAlbums ? Albums() : memories.length ? <><div className="grid gap-5 sm:grid-cols-2">{memories.map(memory => renderMemory(memory, 'feed'))}</div><LoadMore feed={feed} /></> : data.user && !feed.loaded ? <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading memories…</p> : data.user ? <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="photo" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">{query ? 'No matching memories' : 'Every circle starts with a moment.'}</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Share the first photo. You’ll be glad you kept it.</p><button className={button} onClick={() => setModal('upload')}>Share your first memory</button></div> : <div className="grid gap-5 sm:grid-cols-2">{data.welcome.slice(1, 3).map((media, i) => <div key={media.id} className="overflow-hidden rounded-2xl border border-[#e3e7dc] bg-white"><Photo media={media} className="h-[215px] w-full" /><div className="p-4"><p className="font-heading text-base font-bold">{i === 0 ? 'For the spontaneous weekends' : 'And the everyday kind of magic'}</p><p className="mt-1.5 text-sm text-[#6d7566]">{i === 0 ? 'The best plans aren’t always planned.' : 'Not perfect. Just perfectly us.'}</p><button onClick={() => setModal('register')} className="mt-3 flex min-h-11 items-center gap-2 text-sm font-medium text-[#a54c37]">Start making memories<Icon name="arrow" className="h-4 w-4" /></button></div></div>)}</div>}
+              <div className="mb-5 flex items-center justify-between"><h2 className="font-heading text-xl font-bold tracking-tight">Fresh from the circle <span className="ml-1 text-sm font-normal text-[#747c6d]">{feed.total ? feed.total : ''}</span></h2><button className="flex min-h-11 items-center gap-1 text-sm text-[#65715c]" onClick={() => { setTab(tab === 'Photos' ? 'All' : 'Photos') }}><Icon name="grid" className="h-4 w-4" /><span className="hidden sm:inline">Gallery view</span></button></div>
+              <MemoryTabs tabs={view === 'Memories' ? ['All', 'Photos', 'Videos', 'Albums', 'By Uploader'] : ['All', 'Photos', 'Videos']} tab={tab} onTab={t => { setTab(t); setOpenAlbumId(null); setOpenUploaderId(null) }} right={tabActions()} />
+              {showAlbums ? Albums() : showUploaders ? Uploaders() : memories.length ? <>{Controls()}{Grid(memories, 'feed')}<LoadMore feed={feed} /></> : data.user && !feed.loaded ? <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading memories…</p> : data.user ? <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="photo" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">{query ? 'No matching memories' : 'Every circle starts with a moment.'}</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Share the first photo. You’ll be glad you kept it.</p><button className={button} onClick={() => setModal('upload')}>Share your first memory</button></div> : <div className="grid gap-5 sm:grid-cols-2">{data.welcome.slice(1, 3).map((media, i) => <div key={media.id} className="overflow-hidden rounded-2xl border border-[#e3e7dc] bg-white"><Photo media={media} className="h-[215px] w-full" /><div className="p-4"><p className="font-heading text-base font-bold">{i === 0 ? 'For the spontaneous weekends' : 'And the everyday kind of magic'}</p><p className="mt-1.5 text-sm text-[#6d7566]">{i === 0 ? 'The best plans aren’t always planned.' : 'Not perfect. Just perfectly us.'}</p><button onClick={() => setModal('register')} className="mt-3 flex min-h-11 items-center gap-2 text-sm font-medium text-[#a54c37]">Start making memories<Icon name="arrow" className="h-4 w-4" /></button></div></div>)}</div>}
               {!data.user && <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#e1e5d8] bg-[#f0f3e9] p-5"><div><p className="text-sm font-semibold">Your people are one invitation away.</p><p className="mt-1 text-sm text-[#66725b]">Join the circle to share, chat, and stay close.</p></div><button onClick={() => setModal('register')} className="min-h-11 text-sm font-semibold text-[#9e4b38]">Join our circle →</button></div>}
             </>}
             {view === 'Calendar' && <div className="rounded-2xl border border-[#e2e6d9] bg-white p-3 sm:p-5 md:p-7">
@@ -497,8 +578,66 @@ export default function Circle() {
       </section>}
     </aside>
   }
+  function Grid(list: Memory[], source: 'feed' | 'album', inAlbum?: Album) {
+    return <div className={GRID[size]}>{list.map(memory => renderMemory(memory, source, inAlbum))}</div>
+  }
+  /** The selection bar, shown under the tab bar while selecting. */
+  function Controls() {
+    return selecting ? <SelectionBar count={selectedItems.length} loaded={gridFeed.items.length} hasMore={gridFeed.hasMore} ownedCount={selectedItems.filter(ownsMemory).length} busy={bulkBusy}
+      onSelectAll={() => setSelected(new Set(gridFeed.items.map(m => String(m.id))))} onClear={() => setSelected(new Set())} onDownload={downloadSelected} onDelete={deleteSelected} onExit={exitSelecting} /> : null
+  }
+  /**
+   * Right side of the tab bar. "+ New album" exists only on the Albums tab's album list; wherever a memory grid is showing
+   * (All, Photos, Videos, one album, one uploader) it holds Sort by, the view toggle and Select instead.
+   */
+  function tabActions() {
+    if (view === 'Memories' && tab === 'Albums' && !openAlbumId) return <NewAlbumButton onClick={openCreateAlbum} />
+    const gridShown = showAlbums ? !!openAlbumId && albumFeed.items.length > 0 : showUploaders ? !!openUploaderId && feed.items.length > 0 : memories.length > 0
+    return gridShown ? <GalleryToolbar size={size} onSize={setSize} sort={sort} onSort={setSort} selecting={selecting} onToggleSelect={() => (selecting ? exitSelecting() : setSelecting(true))} /> : null
+  }
+  /** "By Uploader": one card per member who has shared something; opening one lists just their memories (filtered and paged by the server). */
+  function Uploaders() {
+    const person = openUploaderId ? data.members.find(m => String(m.id) === openUploaderId) : undefined
+    if (openUploaderId) {
+      const count = uploaderCounts?.[openUploaderId] ?? feed.total
+      return <div>
+        <button type="button" onClick={() => setOpenUploaderId(null)} className="mb-4 flex min-h-11 items-center gap-2 text-sm font-medium text-[#65715c]"><Icon name="arrow" className="h-4 w-4 rotate-180" />All uploaders</button>
+        <div className="mb-5 flex items-center gap-3"><Avatar person={person} /><div className="min-w-0"><h2 className="truncate font-heading text-2xl font-bold tracking-tight">{person?.name || 'Member'}</h2>{count !== null && count !== undefined && <p className="mt-0.5 text-xs text-[#727b69]">{count} {count === 1 ? 'memory' : 'memories'} shared</p>}</div></div>
+        {feed.items.length ? <>{Controls()}{Grid(feed.items, 'feed')}<LoadMore feed={feed} /></> : !feed.loaded ? <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading memories…</p> : <p className="rounded-xl border border-dashed border-[#ccd4c1] bg-white px-5 py-10 text-center text-sm text-[#6b7463]">{person?.name || 'This member'} hasn’t shared anything yet.</p>}
+      </div>
+    }
+    if (!uploaderCounts) return <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading uploaders…</p>
+    const q = query.trim().toLowerCase()
+    const list = data.members.filter(m => (uploaderCounts[String(m.id)] ?? 0) > 0 && (!q || m.name.toLowerCase().includes(q)))
+      .sort((a, b) => (uploaderCounts[String(b.id)] ?? 0) - (uploaderCounts[String(a.id)] ?? 0) || a.name.localeCompare(b.name))
+    if (!list.length) return <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="users" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">{q ? 'No matching members' : 'Nobody has shared yet.'}</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">{q ? 'Try a different name.' : 'Memories will be grouped by who shared them.'}</p>{!q && <button type="button" className={button} onClick={() => setModal('upload')}>Share a memory</button>}</div>
+    return <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{list.map(m => {
+      const n = uploaderCounts[String(m.id)] ?? 0
+      return <li key={String(m.id)}><button type="button" onClick={() => setOpenUploaderId(String(m.id))} className="flex min-h-16 w-full items-center gap-3 rounded-2xl border border-[#e4e7dd] bg-white p-3 text-left transition hover:shadow-md">
+        <Avatar person={m} /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{m.name}</span><span className="block text-xs text-[#727b69]">{n} {n === 1 ? 'memory' : 'memories'}</span></span><Icon name="chevron" className="h-4 w-4 shrink-0 text-[#70776a]" />
+      </button></li>
+    })}</ul>
+  }
   function renderMemory(memory: Memory, source: 'feed' | 'album', inAlbum?: Album) {
-    return <article key={memory.id} className="overflow-hidden rounded-2xl border border-[#e4e7dd] bg-white"><button aria-label={`Open ${memory.description || 'memory'} full screen`} className="block w-full cursor-zoom-in" onClick={() => setLightbox({ source, id: String(memory.id) })}>{memory.file?.mimeType?.startsWith('video') ? <div className="flex h-56 items-center justify-center bg-[#e9ede3] text-sm">Play video →</div> : <Photo media={memory.file} className="h-56 w-full" />}</button><div className="p-4"><div className="flex items-center gap-2"><Avatar person={memory.author} small /><p className="text-sm font-semibold">{memory.author?.name || 'Circle'}</p><span className="ml-auto text-xs text-[#71796a]">{new Date(memory.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span></div>{memory.description ? <p className="my-3 text-sm">{memory.description}</p> : <div className="h-3" />}<div className="flex items-center justify-between border-t border-[#edf0e7] pt-2"><button aria-label="Love this memory" className="flex min-h-11 items-center gap-2 text-sm text-[#a85540]" onClick={async () => { if (await action('react', { memory: String(memory.id) })) await (source === 'album' ? albumFeed : feed).refreshOne(String(memory.id)) }}><Icon name="heart" />{memory.reactions || 'Be the first'}</button>{memory.file?.url && <a href={`${memory.file.url}?download=1`} download className="flex h-11 w-11 items-center justify-center" aria-label="Download memory"><Icon name="download" /></a>}{inAlbum && canManage(inAlbum) && <button aria-label="Remove from album" title="Remove from album" className="flex h-11 w-11 items-center justify-center text-[#8a5a4c]" onClick={() => removeFromAlbum(inAlbum.id, String(memory.id))}><Icon name="trash" className="h-4 w-4" /></button>}</div></div></article>
+    const id = String(memory.id), on = selected.has(id), video = !!memory.file?.mimeType?.startsWith('video'), label = memory.description || 'memory'
+    const when = new Date(memory.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+    const open = (e: ReactMouseEvent) => { if (selecting) pickMemory(id, e.shiftKey); else setLightbox({ source, id }) }
+    const check = <button type="button" aria-pressed={on} aria-label={`${on ? 'Deselect' : 'Select'} ${label}`} onClick={e => { e.stopPropagation(); pickMemory(id, e.shiftKey) }} className={`absolute left-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border-2 transition focus-visible:opacity-100 ${on ? 'border-[#d9715c] bg-[#d9715c] text-white' : 'border-white bg-black/30 text-white'} ${selecting || on ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}><Icon name="check" className={`h-4 w-4 ${on ? '' : 'opacity-0'}`} /></button>
+    const media = (cls: string, sizes: string) => video ? <div className={`flex items-center justify-center bg-[#e9ede3] text-sm ${cls}`}>{size === 'large' ? 'Play video →' : <Icon name="play" className="h-6 w-6 text-[#5d6b52]" />}</div> : <Photo media={memory.file} sizes={sizes} className={cls} />
+    const ring = on ? 'ring-4 ring-inset ring-[#d9715c]' : ''
+    if (size === 'small') {
+      return <div key={id} className="group relative aspect-square overflow-hidden rounded-lg bg-[#eee8df]"><button type="button" title={`${memory.author?.name || 'Circle'} · ${when}`} aria-label={`${selecting ? (on ? 'Deselect' : 'Select') : 'Open'} ${label}`} className={`absolute inset-0 block h-full w-full ${selecting ? 'cursor-pointer' : 'cursor-zoom-in'}`} onClick={open}>{media('h-full w-full', '(max-width: 640px) 25vw, 15vw')}</button>{on && <span aria-hidden="true" className={`pointer-events-none absolute inset-0 ${ring}`} />}{check}</div>
+    }
+    const actions = <>
+      <button aria-label="Love this memory" className="flex min-h-11 items-center gap-2 text-sm text-[#a85540]" onClick={async () => { if (await action('react', { memory: id })) await (source === 'album' ? albumFeed : feed).refreshOne(id) }}><Icon name="heart" className={size === 'medium' ? 'h-4 w-4' : ''} />{memory.reactions || (size === 'medium' ? '' : 'Be the first')}</button>
+      {memory.file?.url && <a href={`${memory.file.url}?download=1`} download className="flex h-11 w-11 items-center justify-center" aria-label="Download memory"><Icon name="download" className={size === 'medium' ? 'h-4 w-4' : ''} /></a>}
+      {inAlbum && canManage(inAlbum) && <button aria-label="Remove from album" title="Remove from album" className="flex h-11 w-11 items-center justify-center text-[#8a5a4c]" onClick={() => removeFromAlbum(inAlbum.id, id)}><Icon name="trash" className="h-4 w-4" /></button>}
+    </>
+    const imageButton = <div className="group relative"><button aria-label={`${selecting ? (on ? 'Deselect' : 'Select') : 'Open'} ${label}${selecting ? '' : ' full screen'}`} className={`block w-full ${selecting ? 'cursor-pointer' : 'cursor-zoom-in'}`} onClick={open}>{media(size === 'medium' ? 'aspect-[4/3] w-full' : 'h-56 w-full', size === 'medium' ? '(max-width: 640px) 50vw, 25vw' : '(max-width: 800px) 90vw, 40vw')}</button>{check}</div>
+    if (size === 'medium') {
+      return <article key={id} className={`overflow-hidden rounded-xl border bg-white ${on ? 'border-[#d9715c] ring-2 ring-[#d9715c]' : 'border-[#e4e7dd]'}`}>{imageButton}<div className="flex items-center gap-1.5 px-3 pb-0.5 pt-2"><Avatar person={memory.author} tiny /><p className="min-w-0 flex-1 truncate text-xs font-semibold">{memory.author?.name || 'Circle'}</p><span className="shrink-0 text-xs text-[#71796a]">{when}</span></div><div className="flex items-center justify-between px-3">{actions}</div></article>
+    }
+    return <article key={id} className={`overflow-hidden rounded-2xl border bg-white ${on ? 'border-[#d9715c] ring-2 ring-[#d9715c]' : 'border-[#e4e7dd]'}`}>{imageButton}<div className="p-4"><div className="flex items-center gap-2"><Avatar person={memory.author} small /><p className="text-sm font-semibold">{memory.author?.name || 'Circle'}</p><span className="ml-auto text-xs text-[#71796a]">{when}</span></div>{memory.description ? <p className="my-3 text-sm">{memory.description}</p> : <div className="h-3" />}<div className="flex items-center justify-between border-t border-[#edf0e7] pt-2">{actions}</div></div></article>
   }
 
   function renderPicker(items: Memory[], list: MemoryFeed) {
@@ -521,7 +660,7 @@ export default function Circle() {
         <button type="button" onClick={() => setOpenAlbumId(null)} className="mb-4 flex min-h-11 items-center gap-2 text-sm font-medium text-[#65715c]"><Icon name="arrow" className="h-4 w-4 rotate-180" />All albums</button>
         <div className="mb-5 flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><h2 className="font-heading text-2xl font-bold tracking-tight">{album.title}</h2>{album.description && <p className="mt-1 text-sm text-[#6f7768]">{album.description}</p>}<p className="mt-2 text-xs text-[#727b69]">{album.memoryCount} {album.memoryCount === 1 ? 'memory' : 'memories'}{album.author ? ` · by ${album.author.name}` : ''}</p></div>
           <div className="flex flex-wrap gap-2"><button type="button" className={button} onClick={() => { setPicked([]); setModal('album-add') }}><Icon name="plus" className="h-4 w-4" />Add memories</button>{isAlbumCreator(album) && <button type="button" aria-label="Edit album name and description" className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[#e4e7de] bg-white px-4 text-sm font-semibold text-[#465c36]" onClick={() => openEditAlbum(album)}><Icon name="edit" className="h-4 w-4" />Edit</button>}{canManage(album) && <button type="button" aria-label="Delete album" className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[#e4e7de] bg-white px-4 text-sm font-semibold text-[#a34230]" onClick={() => deleteAlbum(album)}><Icon name="trash" className="h-4 w-4" />Delete</button>}</div></div>
-        {items.length ? <><div className="grid gap-5 sm:grid-cols-2">{items.map(m => renderMemory(m, 'album', album))}</div><LoadMore feed={albumFeed} /></> : !albumFeed.loaded && album.memoryCount > 0 ? <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading this album…</p> : <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="album" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">This album is empty.</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Add a few memories to fill it up.</p><button type="button" className={button} onClick={() => { setPicked([]); setModal('album-add') }}>Add memories</button></div>}
+        {items.length ? <>{Controls()}{Grid(items, 'album', album)}<LoadMore feed={albumFeed} /></> : !albumFeed.loaded && album.memoryCount > 0 ? <p role="status" className="rounded-xl bg-[#f5f7f0] p-4 text-sm text-[#68775b]">Loading this album…</p> : <div className="rounded-2xl border border-dashed border-[#ccd4c1] bg-white px-5 py-12 text-center"><Icon name="album" className="mx-auto mb-3 h-8 w-8 text-[#788b67]" /><h3 className="font-heading text-lg font-bold">This album is empty.</h3><p className="mb-5 mt-2 text-sm text-[#6b7463]">Add a few memories to fill it up.</p><button type="button" className={button} onClick={() => { setPicked([]); setModal('album-add') }}>Add memories</button></div>}
       </div>
     }
     const list = data.albums.filter(a => a.title.toLowerCase().includes(query.toLowerCase()))
@@ -529,7 +668,7 @@ export default function Circle() {
     return <div className="grid gap-5 sm:grid-cols-2">{list.map(a => {
       const cover = a.cover
       return <button key={a.id} type="button" onClick={() => setOpenAlbumId(a.id)} className="overflow-hidden rounded-2xl border border-[#e4e7dd] bg-white text-left transition hover:shadow-md">
-        {cover ? <Photo media={cover} className="h-44 w-full" /> : <div className="flex h-44 items-center justify-center bg-[#eee8df] text-[#846c5c]"><Icon name="album" className="h-9 w-9" /></div>}
+        {cover?.mimeType?.startsWith('video') ? <div className="relative h-44 w-full overflow-hidden bg-[#e9ede3]"><video src={`${cover.url}#t=0.1`} preload="metadata" muted playsInline aria-hidden="true" tabIndex={-1} className="h-full w-full object-cover" /><span aria-hidden="true" className="absolute bottom-3 right-3 flex h-9 w-9 items-center justify-center rounded-full bg-black/45 text-white"><Icon name="play" className="h-4 w-4" /></span></div> : cover ? <Photo media={cover} className="h-44 w-full" /> : <div className="flex h-44 items-center justify-center bg-[#eee8df] text-[#846c5c]"><Icon name="album" className="h-9 w-9" /></div>}
         <div className="p-4"><p className="truncate font-heading text-base font-bold">{a.title}</p><p className="mt-1 text-xs text-[#727b69]">{a.memoryCount} {a.memoryCount === 1 ? 'memory' : 'memories'}{a.author ? ` · ${a.author.name}` : ''}</p></div>
       </button>
     })}</div>
